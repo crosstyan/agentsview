@@ -94,7 +94,7 @@ override GOFLAGS += -trimpath
 endif
 export GOFLAGS
 
-.PHONY: build build-go build-release homebrew install install-cjk-fts simple-fts frontend frontend-dev dev check-air air-install desktop-dev desktop-build desktop-macos-app desktop-macos-dmg desktop-windows-installer desktop-linux-appimage desktop-app docs-install docs-build docs-serve docs-check docs-screenshots docs-assets-branch docs-generated-assets-branch test test-short test-api-version test-evalingest bench-backends bench-gate bench-gate-config bench-pg-usage test-postgres-tool-search test-postgres test-postgres-ci test-postgres-raw-sync-ci test-postgres-core-ci test-postgres-core-fast-ci test-postgres-core-heavy-ci test-s3 postgres-up postgres-down test-clickhouse test-clickhouse-ci clickhouse-up clickhouse-down e2e memory-e2e vet lint lint-ci lint-golangci lint-golangci-ci lint-golangci-windows nilaway nilaway-golangci-build tidy clean install-hooks ensure-embed-dir pricing-snapshot sqlite-vec-header dev-snapshot help
+.PHONY: build build-go build-headless build-headless-release build-release homebrew install install-headless install-cjk-fts simple-fts frontend frontend-dev dev check-air air-install desktop-dev desktop-build desktop-macos-app desktop-macos-dmg desktop-windows-installer desktop-linux-appimage desktop-app docs-install docs-build docs-serve docs-check docs-screenshots docs-assets-branch docs-generated-assets-branch test test-short test-api-version test-evalingest bench-backends bench-gate bench-gate-config bench-pg-usage test-postgres-tool-search test-postgres test-postgres-ci test-postgres-raw-sync-ci test-postgres-core-ci test-postgres-core-fast-ci test-postgres-core-heavy-ci test-s3 postgres-up postgres-down test-clickhouse test-clickhouse-ci clickhouse-up clickhouse-down e2e memory-e2e vet lint lint-ci lint-golangci lint-golangci-ci lint-golangci-windows nilaway nilaway-golangci-build tidy clean install-hooks ensure-embed-dir pricing-snapshot sqlite-vec-header dev-snapshot help
 
 # Ensure go:embed has at least one file (no-op if frontend is built)
 ensure-embed-dir:
@@ -129,6 +129,38 @@ build-go: pricing-snapshot ensure-embed-dir
 	CGO_ENABLED=1 go build -tags fts5 -ldflags="$(LDFLAGS)" -o agentsview ./cmd/agentsview
 	@chmod +x agentsview
 
+# Build the headless Go binary (skips Node/Svelte frontend, uses fallback assets)
+build-headless: build-go
+
+# Build the headless release Go binary (stripped, skips Node/Svelte frontend)
+build-headless-release: pricing-snapshot ensure-embed-dir
+	CGO_ENABLED=1 go build -tags fts5 -ldflags="$(LDFLAGS_RELEASE)" -trimpath -o agentsview ./cmd/agentsview
+	@chmod +x agentsview
+
+# Install the headless release binary to ~/.local/bin, $GOBIN, or $GOPATH/bin.
+install-headless: build-headless-release
+	@if [ -d "$(HOME)/.local/bin" ]; then \
+		INSTALL_DIR="$(HOME)/.local/bin"; \
+	else \
+		INSTALL_DIR="$${GOBIN:-$$(go env GOBIN)}"; \
+		if [ -z "$$INSTALL_DIR" ]; then \
+			GOPATH_FIRST="$$(go env GOPATH | cut -d: -f1)"; \
+			INSTALL_DIR="$$GOPATH_FIRST/bin"; \
+		fi; \
+		mkdir -p "$$INSTALL_DIR"; \
+	fi; \
+	if [ -d "$$INSTALL_DIR/agentsview" ]; then \
+		echo "Cannot install: $$INSTALL_DIR/agentsview is a directory. Move or delete it, then try again." >&2; exit 1; \
+	fi; \
+	echo "Installing to $$INSTALL_DIR/agentsview"; \
+	tmp="$$(mktemp "$$INSTALL_DIR/agentsview.tmp.XXXXXX")" || exit $$?; \
+	cleanup() { rm -f "$$tmp"; }; \
+	trap cleanup EXIT HUP INT TERM; \
+	cp agentsview "$$tmp" && chmod 755 "$$tmp" && mv -f "$$tmp" "$$INSTALL_DIR/agentsview"; \
+	status=$$?; \
+	trap - EXIT HUP INT TERM; \
+	cleanup; \
+	exit $$status
 # Build with optimizations (release)
 build-release: pricing-snapshot frontend
 	CGO_ENABLED=1 go build -tags fts5 -ldflags="$(LDFLAGS_RELEASE)" -trimpath -o agentsview ./cmd/agentsview

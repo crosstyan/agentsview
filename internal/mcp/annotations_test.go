@@ -38,7 +38,7 @@ func TestToolAnnotations(t *testing.T) {
 					// Semantic searches can contact an embedding provider; file
 					// references query an independently configured Docbank.
 					assert.Equal(tool.Name == ToolSearchContent || tool.Name == ToolQueryRecall ||
-						tool.Name == ToolGetSessionFileReferences,
+						tool.Name == ToolGetSessionFileReferences || tool.Name == ToolSearchVCCAdaptive,
 						*annotations.OpenWorldHint)
 				})
 			}

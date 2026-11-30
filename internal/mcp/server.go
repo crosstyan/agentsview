@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"go.kenn.io/agentsview/internal/apiclient"
+	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/mcpdiscovery"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -59,6 +60,12 @@ const (
 const ToolGetSessionFileReferences = "get_session_file_references"
 
 const ToolGetCompactionSummaries = "get_compaction_summaries"
+
+const (
+	ToolGetVCCView        = "get_vcc_view"
+	ToolReadVCCLines      = "read_vcc_lines"
+	ToolSearchVCCAdaptive = "search_vcc_adaptive"
+)
 
 var routeInstructions = "\nFind sessions by topic: use " + ToolSearchContent + " with mode hybrid, or " + ToolSearchSessions + " for keywords.\n" +
 	"Find a named session: use " + ToolSearchSessions + " with its name as query.\n" +
@@ -106,8 +113,12 @@ type ServeOptions struct {
 	DiscoveryDirectory string
 	BackendURL         string
 	Service            service.SessionService
-	Version            string
-	Now                func() time.Time
+	// OpenLocalDB optionally opens the local read-only SQLite archive for
+	// lossless VCC compilation (preserving DialogueText); when nil, VCC tools
+	// fall back to Service.Messages.
+	OpenLocalDB func(context.Context) (*db.DB, error)
+	Version     string
+	Now         func() time.Time
 	// Profile controls which shared tools the server advertises. The zero
 	// value preserves the full profile.
 	Profile Profile
@@ -180,7 +191,7 @@ func newServer(opts ServeOptions) *mcp.Server {
 		}
 	})
 
-	t := &toolset{svc: opts.Service, now: opts.Now, version: version}
+	t := &toolset{svc: opts.Service, openLocalDB: opts.OpenLocalDB, now: opts.Now, version: version}
 	closedWorld, nonDestructive, openWorld := false, false, true
 	readOnly := &mcp.ToolAnnotations{
 		ReadOnlyHint: true, DestructiveHint: &nonDestructive,
@@ -405,6 +416,29 @@ func newServer(opts ServeOptions) *mcp.Server {
 				"usage reporting. Returns matching sections with links to the published pages.",
 			Annotations: readOnly,
 		}, searchDocs)
+
+		mcp.AddTool(s, &mcp.Tool{
+			Name: ToolGetVCCView,
+			Description: "Render a View-oriented Conversation Compiler (VCC) brief or full view for one session. " +
+				"Defaults to the latest compaction chunk's Brief view with collapsed tool summaries and canonical " +
+				"Full-view line-range pointers (Lstart-Lend) for read_vcc_lines. Higher chunks are newer.",
+			Annotations: readOnly,
+		}, t.getVCCView)
+
+		mcp.AddTool(s, &mcp.Tool{
+			Name: ToolReadVCCLines,
+			Description: "Dereference canonical 1-based line ranges (such as '18-20,23-40' or 'L18-20') " +
+				"from a session's VCC Full view. Use pointers emitted by get_vcc_view or search_vcc_adaptive.",
+			Annotations: readOnly,
+		}, t.readVCCLines)
+
+		mcp.AddTool(s, &mcp.Tool{
+			Name: ToolSearchVCCAdaptive,
+			Description: "Search across sessions (default mode: hybrid semantic + FTS with automatic keyword fallback) " +
+				"and project matching turns into structure-preserving VCC Adaptive views with block roles and " +
+				"canonical Full-view line pointers (Lstart-Lend) for read_vcc_lines.",
+			Annotations: externalRead,
+		}, t.searchVCCAdaptive)
 	}
 
 	if !memoryOnly && service.SupportsFriction(opts.Service) {

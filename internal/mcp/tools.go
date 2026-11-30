@@ -36,9 +36,10 @@ import (
 // toolset holds the dependencies shared by every tool handler. now is
 // injectable so tests can control the self-reference exclusion window.
 type toolset struct {
-	svc     service.SessionService
-	now     func() time.Time
-	version string
+	svc         service.SessionService
+	openLocalDB func(context.Context) (*db.DB, error)
+	now         func() time.Time
+	version     string
 }
 
 func (t *toolset) clock() time.Time {

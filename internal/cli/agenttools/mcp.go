@@ -113,6 +113,17 @@ Add to your MCP client config (e.g. Claude Desktop):
 			cfg, cfgErr := config.LoadPFlagsFor(cmd.Flags(), config.ScopeLocal)
 			if cfgErr == nil {
 				opts.CallLogDir = filepath.Join(cfg.DataDir, "mcp", "calls")
+				remote, _ := cmd.Flags().GetString("server")
+				if strings.TrimSpace(remote) == "" && !query.PgReadRequested(cmd) {
+					localCfg := cfg
+					opts.OpenLocalDB = func(ctx context.Context) (*db.DB, error) {
+						d, err := daemonctl.OpenReadOnlyDB(ctx, localCfg)
+						if err != nil {
+							return nil, err
+						}
+						return d.DB, nil
+					}
+				}
 			} else if httpAddr == "" {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Warning: MCP calls will not be recorded: %v\n", cfgErr)
 			}

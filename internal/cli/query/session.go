@@ -62,6 +62,7 @@ func NewSessionCommand() *cobra.Command {
 	cmd.AddCommand(newSessionSyncCommand())
 	cmd.AddCommand(newSessionWatchCommand())
 	cmd.AddCommand(newSessionSearchCommand())
+	cmd.AddCommand(newSessionVCCCommand())
 	cmd.AddCommand(newSessionLabelCommand())
 	cmd.AddCommand(newSessionParentCommand())
 	return cmd

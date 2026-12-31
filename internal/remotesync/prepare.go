@@ -1013,6 +1013,72 @@ func mirrorFileScopedRoots(
 	return roots, nil
 }
 
+type codexIndexedPath struct {
+	uuid, title, path string
+}
+
+type codexIndexSnapshot map[string][]codexIndexedPath
+
+// Capture the old associations before an index is replaced or removed.
+func (hs RemoteSync) snapshotCodexIndexes(ctx context.Context, mirrorRoot string, indexes []string) (codexIndexSnapshot, error) {
+	paths := make(codexIndexSnapshot)
+	for _, indexPath := range indexes {
+		codex.EvictCodexSessionIndex(indexPath)
+		for uuid, title := range codex.CodexSessionIndexTitles(indexPath) {
+			threadID := hs.Host + "~codex:" + uuid
+			// Revert pages (codex:<thread>_<rollout>) carry the thread's title.
+			pageIDs, err := hs.DB.CodexRevertPageSessionIDs(ctx, threadID)
+			if err != nil {
+				return nil, err
+			}
+			for _, id := range append([]string{threadID}, pageIDs...) {
+				storedPath := hs.DB.GetSessionFilePath(ctx, id)
+				remotePath, ok := strings.CutPrefix(storedPath, hs.Host+":")
+				if !ok {
+					continue
+				}
+				path, err := mirrorRelativeRemoteChangePath(mirrorRoot, remotePath)
+				if err != nil {
+					return nil, err
+				}
+				paths[indexPath] = append(paths[indexPath], codexIndexedPath{uuid, title, path})
+			}
+		}
+	}
+	return paths, nil
+}
+
+// Before downloading, journal every old title in case the process stops
+// during replacement. Afterward, only changed or removed titles need work.
+func (snapshot codexIndexSnapshot) merge(journal MirrorChangeJournal, downloaded bool) (MirrorChangeJournal, JournalMergeStats, error) {
+	changed := make(map[string]bool)
+	for indexPath, paths := range snapshot {
+		var titles map[string]string
+		if downloaded {
+			codex.EvictCodexSessionIndex(indexPath)
+			titles = codex.CodexSessionIndexTitles(indexPath)
+		}
+		for _, entry := range paths {
+			if title, ok := titles[entry.uuid]; !ok || title != entry.title {
+				changed[entry.path] = true
+			}
+		}
+	}
+	if len(changed) == 0 {
+		return journal, JournalMergeStats{}, nil
+	}
+	// A title change must not clear a pending transcript replacement.
+	var force []string
+	for _, entry := range journal.Entries {
+		if entry.InvalidateCache {
+			delete(changed, entry.Path)
+		} else if entry.ForceFullParse && changed[entry.Path] {
+			force = append(force, entry.Path)
+		}
+	}
+	return mergeMirrorChangesWithForce(journal, slices.Collect(maps.Keys(changed)), force)
+}
+
 // prepareMirror applies the manifest delta to the persistent mirror.
 // bootstrap reports that the mirror did not exist before the manifest
 // fetch. The caller holds the mirror lock from before the manifest fetch
@@ -1166,53 +1232,17 @@ func (hs RemoteSync) prepareMirror(
 		observed = append(observed, path)
 		forceFullParseObserved = append(forceFullParseObserved, path)
 	}
-	pendingFullParse := make(map[string]bool, len(journal.Entries))
-	for _, entry := range journal.Entries {
-		pendingFullParse[entry.Path] = entry.ForceFullParse
-	}
 	for _, localPath := range deletions {
 		path, normalizeErr := mirrorRelativeLocalChangePath(mirrorRoot, localPath)
 		if normalizeErr != nil {
 			return nil, normalizeErr
 		}
 		observed = append(observed, path)
-		// A removed file has nothing left to read.
-		delete(pendingFullParse, path)
 	}
 	if refreshFileScoped {
 		for path := range fileScopedPaths {
 			observed = append(observed, path)
 			forceFullParseObserved = append(forceFullParseObserved, path)
-		}
-	}
-	// Capture the old index's sessions before replacement or deletion loses
-	// their association. Journal transcript paths so replay uses the current
-	// provider metadata, including titles from remaining homes.
-	for _, indexPath := range delta.codexIndexes {
-		codex.EvictCodexSessionIndex(indexPath)
-		for uuid := range codex.CodexSessionIndexTitles(indexPath) {
-			threadID := hs.Host + "~codex:" + uuid
-			// Revert pages (codex:<thread>_<rollout>) carry the thread's title.
-			pageIDs, err := hs.DB.CodexRevertPageSessionIDs(ctx, threadID)
-			if err != nil {
-				return nil, err
-			}
-			for _, id := range append([]string{threadID}, pageIDs...) {
-				storedPath := hs.DB.GetSessionFilePath(ctx, id)
-				remotePath, ok := strings.CutPrefix(storedPath, hs.Host+":")
-				if !ok {
-					continue
-				}
-				path, err := mirrorRelativeRemoteChangePath(mirrorRoot, remotePath)
-				if err != nil {
-					return nil, err
-				}
-				observed = append(observed, path)
-				// An index change doesn't save a pending transcript.
-				if pendingFullParse[path] {
-					forceFullParseObserved = append(forceFullParseObserved, path)
-				}
-			}
 		}
 	}
 	var mergeStats JournalMergeStats
@@ -1302,7 +1332,15 @@ func (hs RemoteSync) prepareMirror(
 	if !mutatesMirror && !hasPending && !pendingTitles {
 		return nil, nil
 	}
-	if err := prepared.replaceJournal(journalPath, journal); err != nil {
+	indexes, err := hs.snapshotCodexIndexes(ctx, mirrorRoot, delta.codexIndexes)
+	if err != nil {
+		return nil, err
+	}
+	fallback, _, err := indexes.merge(journal, false)
+	if err != nil {
+		return nil, err
+	}
+	if err := prepared.replaceJournal(journalPath, fallback); err != nil {
 		return nil, fmt.Errorf("persist pending mirror changes: %w", err)
 	}
 	// Deletions precede extraction so remote file/directory type changes cannot
@@ -1343,6 +1381,10 @@ func (hs RemoteSync) prepareMirror(
 			return nil, err
 		}
 	}
+	journal, titleStats, err := indexes.merge(journal, true)
+	if err != nil {
+		return nil, err
+	}
 	if journal.FullImport {
 		hs.reportProgressDetail(fmt.Sprintf(
 			"Planning import from %s: every session will be re-read", hs.Host,
@@ -1379,6 +1421,9 @@ func (hs RemoteSync) prepareMirror(
 	if err != nil {
 		return nil, err
 	}
+	mergeStats.New += titleStats.New
+	mergeStats.Rearmed += titleStats.Rearmed
+	mergeStats.Replayed -= titleStats.Rearmed
 	pending.Stats.PendingNew = mergeStats.New
 	pending.Stats.PendingRearmed = mergeStats.Rearmed
 	pending.Stats.PendingReplayed = mergeStats.Replayed

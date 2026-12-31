@@ -5,11 +5,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.kenn.io/agentsview/internal/config"
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/parser"
 	syncpkg "go.kenn.io/agentsview/internal/sync"
@@ -207,4 +209,38 @@ func TestHTTPResumeChangedInput(t *testing.T) {
 			assert.Equal(t, "complete output", call.ResultEvents[0].Content)
 		})
 	}
+}
+
+func TestHTTPResumeCodexIndexAppend(t *testing.T) {
+	t.Parallel()
+	remote := newMirrorTestRemote(t)
+	home := t.TempDir()
+	root := filepath.Join(home, "sessions")
+	require.NoError(t, os.MkdirAll(root, 0o755))
+	index := filepath.Join(home, parser.CodexSessionIndexFilename)
+	var titles strings.Builder
+	add := func(i int) {
+		t.Helper()
+		id := fmt.Sprintf("019f0000-0000-7000-8000-%012d", i)
+		writeMirrorRollout(t, root, id, "hello", time.Now())
+		fmt.Fprintf(&titles, `{"id":"%s","thread_name":"Chat %d"}`+"\n", id, i)
+	}
+	for i := range 100 {
+		add(i)
+	}
+	require.NoError(t, os.WriteFile(index, []byte(titles.String()), 0o600))
+	var err error
+	remote.targets, err = ResolveTargets(t.Context(), config.Config{
+		AgentDirs:        map[parser.AgentType][]string{parser.AgentCodex: {root}},
+		ProviderMetadata: map[parser.AgentType]map[string][]string{parser.AgentCodex: {root: {home}}},
+	})
+	require.NoError(t, err)
+	_, hs := newMirrorSync(t, remote, t.TempDir())
+	interruptImport(t, hs, 100)
+	add(100)
+	require.NoError(t, os.WriteFile(index, []byte(titles.String()), 0o600))
+	stats, err := hs.Run(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 100, stats.Skipped)
+	assert.Equal(t, 1, stats.SessionsSynced)
 }

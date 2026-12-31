@@ -63,9 +63,6 @@ func (p *deltaPlanProvider) ChangedPathRelevance(
 func (p *deltaPlanProvider) SourcesForChangedPath(
 	_ context.Context, req parser.ChangedPathRequest,
 ) ([]parser.SourceRef, error) {
-	if p.relevance == parser.ChangedPathUnclassified {
-		return nil, nil
-	}
 	return []parser.SourceRef{{
 		Provider: p.Definition().Type, Key: req.Path,
 		DisplayPath: req.Path, FingerprintKey: req.Path,
@@ -148,8 +145,6 @@ func TestPruneRemoteSkipCacheExactAndFallbackFamilies(t *testing.T) {
 		},
 	}
 	changed := filepath.Join(localDir, "changed.jsonl")
-	require.NoError(t, os.MkdirAll(localDir, 0o755))
-	require.NoError(t, os.WriteFile(changed, []byte("changed"), 0o600))
 	journalPath, err := mirrorRelativeLocalChangePath(root, changed)
 	require.NoError(t, err)
 	journal := MirrorChangeJournal{Version: mirrorJournalVersion, Entries: []MirrorChangeEntry{{
@@ -231,8 +226,6 @@ func TestPreparedDeltaImportPoisonProjectionDisarmsAndRearms(t *testing.T) {
 	localDir := remappedRemotePath(root, remoteDir)
 	agent := parser.AgentType("delta-provider")
 	changed := filepath.Join(localDir, "poison.jsonl")
-	require.NoError(t, os.MkdirAll(localDir, 0o755))
-	require.NoError(t, os.WriteFile(changed, []byte("changed"), 0o600))
 	journalPath, err := mirrorRelativeLocalChangePath(root, changed)
 	require.NoError(t, err)
 	journal := MirrorChangeJournal{Version: mirrorJournalVersion, Entries: []MirrorChangeEntry{{

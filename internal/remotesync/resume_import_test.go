@@ -250,20 +250,32 @@ func TestHTTPResumeCodexIndexAppend(t *testing.T) {
 	assert.Equal(t, 1, stats.SessionsSynced)
 }
 
-func TestHTTPResumeAfterDeletion(t *testing.T) {
+func TestHTTPResumeAfterMetadataDeletion(t *testing.T) {
 	t.Parallel()
 	remote := newMirrorTestRemote(t)
-	var path string
-	for i := range 100 {
-		path = remote.writeSession(t, fmt.Sprintf("chat-%d.jsonl", i), time.Now(), "hello")
+	for i := range 99 {
+		remote.writeSession(t, fmt.Sprintf("chat-%d.jsonl", i), time.Now(), "hello")
 	}
-	_, hs := newMirrorSync(t, remote, t.TempDir())
+	dir := filepath.Join(remote.dir, "project", "parent", "subagents")
+	require.NoError(t, os.MkdirAll(dir, 0o755))
+	body := testjsonl.NewSessionBuilder().AddClaudeUser("2026-08-05T03:40:00Z", "Review").String()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "agent-reviewer.jsonl"), []byte(body), 0o600))
+	meta := filepath.Join(dir, "agent-reviewer.meta.json")
+	require.NoError(t, os.WriteFile(meta, []byte(`{"description":"Review title"}`), 0o600))
+	database, hs := newMirrorSync(t, remote, t.TempDir())
 	hs.Full = true
 	interruptImport(t, hs, 100)
-	require.NoError(t, os.Remove(path))
+	title, _, err := database.GetSessionName(t.Context(), "devbox~agent-reviewer")
+	require.NoError(t, err)
+	require.Equal(t, "Review title", title)
+	require.NoError(t, os.Remove(meta))
 	hs.Full = false
 	stats, err := hs.Run(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, 99, stats.Skipped)
-	assert.Zero(t, stats.SessionsSynced)
+	assert.Equal(t, 1, stats.SessionsSynced)
+	title, found, err := database.GetSessionName(t.Context(), "devbox~agent-reviewer")
+	require.NoError(t, err)
+	assert.True(t, found)
+	assert.Empty(t, title)
 }

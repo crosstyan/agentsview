@@ -674,8 +674,8 @@ func cacheInvalidationJournalPhysicalPaths(
 	layout importLayout,
 	journal MirrorChangeJournal,
 ) map[string]struct{} {
-	return journalPhysicalPaths(layout, journal, func(entry MirrorChangeEntry, path string) bool {
-		return entry.InvalidateCache && parser.IsRegularFile(path)
+	return journalPhysicalPaths(layout, journal, func(entry MirrorChangeEntry) bool {
+		return entry.InvalidateCache
 	})
 }
 
@@ -683,7 +683,7 @@ func forceFullParseJournalPhysicalPaths(
 	layout importLayout,
 	journal MirrorChangeJournal,
 ) map[string]struct{} {
-	return journalPhysicalPaths(layout, journal, func(entry MirrorChangeEntry, _ string) bool {
+	return journalPhysicalPaths(layout, journal, func(entry MirrorChangeEntry) bool {
 		return entry.ForceFullParse
 	})
 }
@@ -691,14 +691,17 @@ func forceFullParseJournalPhysicalPaths(
 func journalPhysicalPaths(
 	layout importLayout,
 	journal MirrorChangeJournal,
-	include func(MirrorChangeEntry, string) bool,
+	include func(MirrorChangeEntry) bool,
 ) map[string]struct{} {
 	armed := make(map[string]struct{})
 	for _, entry := range journal.Entries {
+		if !include(entry) {
+			continue
+		}
 		physical, err := safeLocalArchivePath(
 			layout.paths.root, filepath.FromSlash(entry.Path),
 		)
-		if err == nil && include(entry, physical) {
+		if err == nil {
 			armed[physical] = struct{}{}
 		}
 	}

@@ -8,6 +8,8 @@ import (
 	"log"
 	"maps"
 	"slices"
+	"strings"
+	"time"
 
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/kept"
@@ -21,6 +23,30 @@ var (
 	toolsPartsAfterSessionsObserver func()
 )
 
+func toolDateFilters(f db.AnalyticsFilter) (all, window db.AnalyticsFilter) {
+	all, window = f, f
+	all.From, all.To = "", ""
+	// Keep rolling ranges reusable across midnight. Include future timestamps
+	// in the fill so the saved open end describes the rows actually read.
+	if f.To != "" && f.To >= time.Now().In(f.Location()).Format(time.DateOnly) {
+		window.To = ""
+	}
+	return all, window
+}
+
+func toolPartCovers(part kept.Part[[]ToolAnalyticsRow], fingerprint, from, to string) bool {
+	if fingerprint == "" || part.Fingerprint != fingerprint {
+		return false
+	}
+	start, end, ok := strings.Cut(part.Group, "|")
+	return ok && start <= from && (end == "" || to != "" && end >= to)
+}
+
+func replaceToolPart(saved, incoming kept.Part[[]ToolAnalyticsRow]) bool {
+	from, to, _ := strings.Cut(incoming.Group, "|")
+	return incoming.Fingerprint != "" && !toolPartCovers(saved, incoming.Fingerprint, from, to)
+}
+
 func toolsToRead(ctx context.Context, q db.SessionExportQuerier, all, f db.AnalyticsFilter, parts map[string]kept.Part[[]ToolAnalyticsRow]) (map[string]toolSessionInfo, []string, error) {
 	sessions, err := toolSessions(ctx, q, all, nil, true)
 	if err != nil {
@@ -28,7 +54,7 @@ func toolsToRead(ctx context.Context, q db.SessionExportQuerier, all, f db.Analy
 	}
 	var missing []string
 	for id, session := range sessions {
-		if session.fingerprint == "" || parts[id].Fingerprint != session.fingerprint {
+		if !toolPartCovers(parts[id], session.fingerprint, f.From, f.To) {
 			missing = append(missing, id)
 		}
 	}
@@ -44,8 +70,7 @@ func toolsToRead(ctx context.Context, q db.SessionExportQuerier, all, f db.Analy
 }
 
 func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f db.AnalyticsFilter) (ToolsAnalyticsResponse, error) {
-	all := f
-	all.From, all.To = "", ""
+	all, window := toolDateFilters(f)
 	key, err := json.Marshal(all, json.Deterministic(true))
 	if err != nil {
 		return ToolsAnalyticsResponse{}, err
@@ -86,13 +111,14 @@ func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f d
 	if len(missing) > 0 && toolsPartsReadObserver != nil {
 		toolsPartsReadObserver(missing)
 	}
-	calls, err := toolRowsFor(ctx, tx, all, f, sessions, missing)
+	calls, err := toolRowsFor(ctx, tx, window, f, sessions, missing)
 	_ = tx.Rollback()
 	if err != nil {
 		return ToolsAnalyticsResponse{}, err
 	}
+	group := window.From + "|" + window.To
 	for _, id := range missing {
-		parts[id] = kept.Part[[]ToolAnalyticsRow]{ID: id, Fingerprint: sessions[id].fingerprint}
+		parts[id] = kept.Part[[]ToolAnalyticsRow]{ID: id, Fingerprint: sessions[id].fingerprint, Group: group}
 	}
 	for _, row := range calls {
 		id := row.SessionID
@@ -135,7 +161,7 @@ func (store *Analytics) saveToolsParts(slot, version string, parts map[string]ke
 		delete(merged, id)
 	}
 	for _, id := range refreshed {
-		if part := parts[id]; part.Fingerprint != "" {
+		if part := parts[id]; replaceToolPart(merged[id], part) {
 			merged[id] = part
 		}
 	}

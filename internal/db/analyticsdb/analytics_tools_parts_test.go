@@ -441,6 +441,55 @@ func TestToolsPartsNewProjectFilter(t *testing.T) {
 	assert.Contains(t, query, "strftime('%Y-%m-%d'")
 }
 
+func TestToolsPartsWidenWindow(t *testing.T) {
+	t.Setenv("CACHE_DIRECTORY", t.TempDir())
+	d := testDB(t)
+	ctx := t.Context()
+	coretest.InsertSession(t, d.DB, "a", "project")
+	insertToolsCall(t, d, "a", 0, "2025-01-01T12:00:00Z")
+	insertToolsCall(t, d, "a", 1, "2025-03-05T12:00:00Z")
+	insertToolsCall(t, d, "a", 2, "2025-03-30T12:00:00Z")
+	f := db.AnalyticsFilter{Timezone: "UTC", From: "2025-03-25", To: "2025-03-31"}
+	query := observeToolsQuery(t)
+	var reads []string
+	defer setToolsPartsReadObserver(func(ids []string) { reads = append(reads, ids...) })()
+	week, err := d.analyticsTools(ctx, f)
+	require.NoError(t, err)
+	require.Equal(t, 1, week.TotalCalls)
+	from, to := f.MessageWindowBoundsUTC()
+	pred, _ := db.AnalyticsMessageWindowPred("m.timestamp", from, to)
+	assert.Contains(t, query(), pred)
+	f.From = "2025-03-02"
+	month, err := d.analyticsTools(ctx, f)
+	require.NoError(t, err)
+	require.Equal(t, 2, month.TotalCalls)
+	require.Equal(t, []string{"a", "a"}, reads)
+	reads = nil
+	f.From = "2025-03-25"
+	got, err := d.analyticsTools(ctx, f)
+	require.NoError(t, err)
+	require.Equal(t, week, got)
+	require.Empty(t, reads)
+}
+
+func TestToolsPartsRollingWindow(t *testing.T) {
+	t.Setenv("CACHE_DIRECTORY", t.TempDir())
+	d := testDB(t)
+	now := time.Now().UTC()
+	coretest.InsertSession(t, d.DB, "a", "project")
+	insertToolsCall(t, d, "a", 0, now.Format(time.RFC3339))
+	insertToolsCall(t, d, "a", 1, now.AddDate(0, 0, 2).Format(time.RFC3339))
+	f := db.AnalyticsFilter{Timezone: "UTC", From: now.AddDate(0, 0, -6).Format(time.DateOnly), To: now.AddDate(0, 0, 1).Format(time.DateOnly)}
+	first, err := d.analyticsTools(t.Context(), f)
+	require.NoError(t, err)
+	require.Equal(t, 1, first.TotalCalls)
+	defer setToolsPartsReadObserver(func(ids []string) { t.Errorf("reread %v", ids) })()
+	f.From, f.To = now.AddDate(0, 0, -5).Format(time.DateOnly), now.AddDate(0, 0, 2).Format(time.DateOnly)
+	next, err := d.analyticsTools(t.Context(), f)
+	require.NoError(t, err)
+	require.Equal(t, 2, next.TotalCalls)
+}
+
 func TestToolsPartsShareDates(t *testing.T) {
 	const zone = "America/New_York"
 	t.Setenv("CACHE_DIRECTORY", t.TempDir())
@@ -474,7 +523,7 @@ func TestToolsPartsShareDates(t *testing.T) {
 		require.Equal(t, BuildToolsAnalytics(rows), got)
 	}
 	check("2025-03-01", "2025-03-31", "spanning")
-	check("2025-01-01", "2025-12-31", "old")
+	check("2025-01-01", "2025-12-31", "old", "spanning")
 	_, err := d.Writer().ExecContext(ctx, `DELETE FROM sessions WHERE id='old'`)
 	require.NoError(t, err)
 	check("2025-03-02", "2025-04-01")

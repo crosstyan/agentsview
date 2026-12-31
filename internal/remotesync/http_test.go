@@ -3357,6 +3357,16 @@ func TestHTTPSyncDisarmedFullReplayKeepsRemovedFileScopedTarget(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, remote.archiveRequests, 1)
 	require.NoError(t, first.Close())
+
+	// An unrelated download fails after its path reaches the journal.
+	path := remote.writeSession(t, "new.jsonl", time.Now(), "new")
+	remote.serveArchive = func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "download failed", http.StatusInternalServerError)
+	}
+	_, err = hs.Prepare(t.Context())
+	require.Error(t, err)
+	remote.serveArchive = nil
+	require.NoError(t, os.Remove(path))
 	delete(remote.targets.Dirs, parser.AgentWindsurf)
 	delete(remote.targets.Files, parser.AgentWindsurf)
 

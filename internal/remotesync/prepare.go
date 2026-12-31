@@ -1152,9 +1152,8 @@ func (hs RemoteSync) prepareMirror(
 		}
 		return false, nil
 	}
-	// A disarmed journal represents a mirror snapshot that is already ready to
-	// process. Full journals discard their changed paths when disarmed.
-	deferFileScopedRefresh := journal.FullImport && !journal.InvalidateAll && len(journal.Entries) == 0
+	// A failed download can add paths without invalidating the saved export.
+	deferFileScopedRefresh := journal.FullImport && !journal.InvalidateAll
 	if !journal.FullImport {
 		for _, entry := range journal.Entries {
 			fileScoped, classifyErr := fileScopedChange(entry.Path)

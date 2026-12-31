@@ -15,6 +15,7 @@ import (
 	"go.kenn.io/agentsview/internal/parser"
 	"go.kenn.io/agentsview/internal/parser/antigravity"
 	syncpkg "go.kenn.io/agentsview/internal/sync"
+	"go.kenn.io/agentsview/internal/sync/sessionwrite"
 	"go.kenn.io/agentsview/internal/sync/sourcefile"
 )
 
@@ -130,6 +131,7 @@ func (im Importer) PreparePending(
 	}
 	config.ArchiveContent = im.DB.ArchiveContent()
 	config.CompleteSourceMirror = im.completeSourceMirror
+	config.ResumeImport = true
 	config.OriginMetadata = im.OriginMetadata
 
 	physicalPaths := make([]string, 0, len(request.Journal.Entries))
@@ -321,7 +323,12 @@ func (pending *PreparedDeltaImport) Execute(
 	stats.incomplete = !engineStats.ProcessingComplete()
 
 	cachePersistStart := time.Now()
-	if err := serialize(ctx, func() error { return pending.persistSkipCache(ctx, pending.database, engine) }); err != nil {
+	// Keep committed progress even when the import hit its deadline. The
+	// write turn limits how long a canceled import can wait for the writer.
+	saveCtx := context.WithoutCancel(ctx)
+	if err := serialize(saveCtx, func() error {
+		return pending.persistSkipCache(saveCtx, pending.database, engine, engineStats.ProcessingComplete())
+	}); err != nil {
 		stats.CachePersistDuration += time.Since(cachePersistStart)
 		stats.JournalOutcome = JournalCachePersistFailed
 		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -391,17 +398,30 @@ func (pending *PreparedDeltaImport) persistImportDataVersion(
 	return nil
 }
 
+func clearImportedFiles(cache map[string]int64) {
+	maps.DeleteFunc(cache, func(key string, _ int64) bool {
+		return strings.HasSuffix(key, sessionwrite.ImportedSkipMarker)
+	})
+}
+
 func (pending *PreparedDeltaImport) persistSkipCache(ctx context.Context,
 	database *archivedb.DB,
 	engine *syncpkg.Engine,
+	complete bool,
 ) error {
 	if pending.save != nil {
 		return pending.save(database, engine, pending.layout.paths)
 	}
-	if pending.full {
-		return saveEngineSkipCache(ctx, database, engine, pending.layout.paths)
-	}
 	current := remoteEngineSkipCache(engine, pending.layout.paths)
+	if complete {
+		clearImportedFiles(current)
+	}
+	if pending.full {
+		if err := database.ReplaceRemoteSkippedFiles(ctx, pending.layout.paths.host, current); err != nil {
+			return fmt.Errorf("save skip cache: %w", err)
+		}
+		return nil
+	}
 	deletes, upserts := diffRemoteSkipCache(pending.remoteCache, current)
 	if database != pending.database {
 		merged, err := pending.database.LoadRemoteSkippedFiles(

@@ -176,11 +176,10 @@ func mergeMirrorChangesWithForce(
 		forceFullParse[path] = struct{}{}
 	}
 
-	if journal.FullImport {
-		if len(observed) > 0 {
-			journal = overflowMirrorChanges(journal, len(forceFullParse) > 0)
-		}
-		return journal, JournalMergeStats{Rearmed: len(observed)}, nil
+	// A pending full import still needs the changed paths to invalidate
+	// only the progress affected since its last attempt.
+	if journal.FullImport && len(forceFullParse) > 0 {
+		journal.ForceFullParseAll = true
 	}
 
 	entries := make(map[string]MirrorChangeEntry, len(journal.Entries)+len(observed))
@@ -232,6 +231,7 @@ func overflowMirrorChanges(
 	journal MirrorChangeJournal, forceFullParse bool,
 ) MirrorChangeJournal {
 	if journal.FullImport {
+		journal.Entries = nil
 		journal.InvalidateAll = true
 		if forceFullParse {
 			journal.ForceFullParseAll = true
@@ -325,6 +325,10 @@ func attachFileScopedJournalDirs(
 func disarmMirrorChanges(journal MirrorChangeJournal) MirrorChangeJournal {
 	disarmed := journal
 	disarmed.InvalidateAll = false
+	if disarmed.FullImport {
+		disarmed.Entries = nil
+		return disarmed
+	}
 	disarmed.Entries = append([]MirrorChangeEntry(nil), journal.Entries...)
 	for i := range disarmed.Entries {
 		disarmed.Entries[i].InvalidateCache = false
@@ -389,9 +393,6 @@ func validateMirrorChangeJournal(journal MirrorChangeJournal) error {
 			return fmt.Errorf(
 				"full journal has invalid reason %q", journal.FullImportReason,
 			)
-		}
-		if len(journal.Entries) != 0 {
-			return errors.New("full journal must not contain path entries")
 		}
 	} else if journal.FullImportReason != "" || journal.InvalidateAll ||
 		journal.ForceFullParseAll {

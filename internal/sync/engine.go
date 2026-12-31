@@ -205,6 +205,8 @@ type EngineConfig struct {
 	// complete export. A missing resolved file can prove a source is gone.
 	// Leave false for partial extracts; a full parse alone proves no coverage.
 	CompleteSourceMirror bool
+	// ResumeImport remembers committed mirror files across interrupted imports.
+	ResumeImport bool
 	// InitialSkipCache seeds an ephemeral engine with caller-owned translated
 	// skip state. Rebuild contributors use it because their engine is created
 	// inside the atomic replacement workflow.
@@ -623,6 +625,7 @@ func NewEngine(ctx context.Context,
 			StableSourceSnapshots:  cfg.StableSourceSnapshots,
 			StoredPathResolver:     cfg.StoredPathResolver,
 			CompleteSourceMirror:   cfg.CompleteSourceMirror,
+			ResumeImport:           cfg.ResumeImport,
 			ProviderMigrationModes: providerModes,
 			DigestVerifiedAt:       make(map[string]time.Time),
 		},
@@ -9342,6 +9345,14 @@ func (e *Engine) collectAndBatchWithOptions(
 					pendingStagedGC, r.StagedGCRelease,
 				)
 				r.StagedGCRelease = nil
+			}
+			if e.files.ResumeImport && r.CacheSkip && !sourceNeedsRetry {
+				// Only physical files have paths the mirror journal can invalidate.
+				if info, err := os.Stat(r.Path); err == nil && info.Mode().IsRegular() {
+					pendingCacheWrites = append(pendingCacheWrites, skipCacheWrite{
+						agent: r.agent, key: sessionwrite.ImportedSkipKey(r.Path, r.agent), mtime: r.Mtime,
+					})
+				}
 			}
 			if r.CacheAfterWrite && !sourceNeedsRetry {
 				pendingCacheWrites = append(pendingCacheWrites, skipCacheWrite{

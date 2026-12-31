@@ -81,24 +81,21 @@ func TestMirrorChangeJournalBoundsAndDisarm(t *testing.T) {
 		ForceFullParseAll: true,
 	}, overflow)
 
-	disarmed := disarmMirrorChanges(MirrorChangeJournal{
-		Version:           mirrorJournalVersion,
-		FullImport:        true,
-		FullImportReason:  FullImportJournalRecovery,
-		InvalidateAll:     true,
-		ForceFullParseAll: true,
-		Entries: []MirrorChangeEntry{{
-			Path: "session.jsonl", InvalidateCache: true, ForceFullParse: true,
-		}},
-	})
+	replay, _, err := mergeMirrorChangesWithForce(MirrorChangeJournal{
+		Version: mirrorJournalVersion, FullImport: true, FullImportReason: FullImportJournalRecovery,
+	}, []string{"session.jsonl"}, []string{"session.jsonl"})
+	require.NoError(t, err)
+	require.NoError(t, validateMirrorChangeJournal(replay))
+	assert.False(t, replay.InvalidateAll)
+	assert.Equal(t, []MirrorChangeEntry{{
+		Path: "session.jsonl", InvalidateCache: true, ForceFullParse: true,
+	}}, replay.Entries)
+	disarmed := disarmMirrorChanges(replay)
 	assert.Equal(t, MirrorChangeJournal{
 		Version:           mirrorJournalVersion,
 		FullImport:        true,
 		FullImportReason:  FullImportJournalRecovery,
 		ForceFullParseAll: true,
-		Entries: []MirrorChangeEntry{{
-			Path: "session.jsonl", ForceFullParse: true,
-		}},
 	}, disarmed)
 }
 

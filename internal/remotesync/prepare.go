@@ -755,7 +755,7 @@ func (p *PreparedRemote) RebuildContributor(
 	persistSkipCache := func(engine *syncpkg.Engine, database *archivedb.DB) error {
 		var err error
 		if p.mirrorImport != nil {
-			err = p.mirrorImport.pending.persistSkipCache(ctx, database, engine)
+			err = p.mirrorImport.pending.persistSkipCache(ctx, database, engine, true)
 		} else {
 			err = saveEngineSkipCache(ctx, database, engine, layout.paths)
 		}
@@ -819,7 +819,9 @@ func (p *PreparedRemote) RebuildContributor(
 	if p.mirrorImport != nil {
 		contributor.ForceParse = p.mirrorImport.pending.forceParse
 		contributor.ForceFullParseAfterCache = p.mirrorImport.pending.forceFullParse
-		contributor.Config.InitialSkipCache = p.mirrorImport.pending.cache
+		// A replacement archive has none of the active archive's imported sessions.
+		contributor.Config.InitialSkipCache = maps.Clone(p.mirrorImport.pending.cache)
+		clearImportedFiles(contributor.Config.InitialSkipCache)
 	}
 	if p.sync.Lifecycle != nil {
 		contributor.Started = p.sync.Lifecycle.RebuildStarted
@@ -1085,11 +1087,9 @@ func (hs RemoteSync) prepareMirror(
 		return false, nil
 	}
 	// A disarmed journal represents a mirror snapshot that is already ready to
-	// process. Full journals cannot retain path entries, so their host-wide flag
-	// selects replay while the saved provider roots protect and classify the
-	// sanitized snapshot if the current target response changed.
-	deferFileScopedRefresh := journal.FullImport && !journal.InvalidateAll
-	if !deferFileScopedRefresh {
+	// process. Full journals discard their changed paths when disarmed.
+	deferFileScopedRefresh := journal.FullImport && !journal.InvalidateAll && len(journal.Entries) == 0
+	if !journal.FullImport {
 		for _, entry := range journal.Entries {
 			fileScoped, classifyErr := fileScopedChange(entry.Path)
 			if classifyErr != nil {

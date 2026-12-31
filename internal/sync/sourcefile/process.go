@@ -626,6 +626,14 @@ func (fp *Processor) ProcessProviderFile(
 	if file.ProviderSource != nil && !file.ProviderProcess && !usesProvider {
 		return Result{}, false
 	}
+	if fp.ResumeImport && !fp.ForceParseBypassesCache(file) {
+		fp.Writer.SkipMu.RLock()
+		_, imported := fp.Writer.SkipCache[sessionwrite.ImportedSkipKey(file.Path, file.Agent)]
+		fp.Writer.SkipMu.RUnlock()
+		if imported && !fp.pathNeedsCachedSkipBypass(ctx, file.Agent, file.Path) {
+			return Result{Skip: true, NoCacheSkip: true}, true
+		}
+	}
 	if fp.longerCopyKept(file) {
 		return Result{Skip: true, NoCacheSkip: true}, true
 	}

@@ -22,6 +22,14 @@ func ProviderAgentSkipCacheKey(key string, agent parser.AgentType) string {
 	return key + db.ProviderAgentSkipMarker + string(agent)
 }
 
+const ImportedSkipMarker = "?imported"
+
+// ImportedSkipKey records a committed file until the mirror journal retires
+// or invalidates it because the file or one of its inputs changed.
+func ImportedSkipKey(path string, agent parser.AgentType) string {
+	return ProviderAgentSkipCacheKey(path, agent) + ImportedSkipMarker
+}
+
 const SourceHashSkipMarker = "?source_hash="
 
 // longerCopySkipMarker keys the entry of a file that lost to a longer copy.

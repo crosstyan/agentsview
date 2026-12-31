@@ -52,6 +52,7 @@ type Processor struct {
 	StableSourceSnapshots  bool
 	StoredPathResolver     func(string) (string, bool)
 	CompleteSourceMirror   bool
+	ResumeImport           bool
 	ProviderMigrationModes map[parser.AgentType]parser.ProviderMigrationMode
 	// StagedProviderStatHashes is a test observability seam that
 	// counts every successful staging of pr.ProviderStatHash in

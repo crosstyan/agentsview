@@ -170,7 +170,9 @@ func TestEvenerRemoteDeltaRefreshesForkWhenParentArrives(t *testing.T) {
 			require.NoError(t, os.WriteFile(changedPath, []byte(content), 0o600))
 			relative, err := mirrorRelativeLocalChangePath(root, changedPath)
 			require.NoError(t, err)
-			pending, err := importer.PreparePending(t.Context(), DeltaImportRequest{Journal: MirrorChangeJournal{Version: mirrorJournalVersion, Entries: []MirrorChangeEntry{{Path: relative}}}})
+			journal, _, err := mergeMirrorChanges(MirrorChangeJournal{Version: mirrorJournalVersion}, []string{relative})
+			require.NoError(t, err)
+			pending, err := importer.PreparePending(t.Context(), DeltaImportRequest{Journal: journal})
 			require.NoError(t, err)
 			stats, err := pending.Execute(t.Context())
 			if tc.wantFailure {

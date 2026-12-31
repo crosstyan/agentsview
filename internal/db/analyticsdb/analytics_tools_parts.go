@@ -21,9 +21,7 @@ var (
 	toolsPartsAfterSessionsObserver func()
 )
 
-func toolsToRead(ctx context.Context, q db.SessionExportQuerier, f db.AnalyticsFilter, parts map[string]kept.Part[[]ToolAnalyticsRow]) (map[string]toolSessionInfo, []string, error) {
-	all := f
-	all.From, all.To = "", ""
+func toolsToRead(ctx context.Context, q db.SessionExportQuerier, all, f db.AnalyticsFilter, parts map[string]kept.Part[[]ToolAnalyticsRow]) (map[string]toolSessionInfo, []string, error) {
 	sessions, err := toolSessions(ctx, q, all, nil, true)
 	if err != nil {
 		return nil, nil, err
@@ -59,7 +57,7 @@ func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f d
 	if err != nil {
 		return ToolsAnalyticsResponse{}, err
 	}
-	sessions, missing, err := toolsToRead(ctx, tx, f, parts)
+	sessions, missing, err := toolsToRead(ctx, tx, all, f, parts)
 	_ = tx.Rollback()
 	if err != nil {
 		return ToolsAnalyticsResponse{}, err
@@ -79,7 +77,7 @@ func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f d
 		if err != nil {
 			return ToolsAnalyticsResponse{}, err
 		}
-		sessions, missing, err = toolsToRead(ctx, tx, f, parts)
+		sessions, missing, err = toolsToRead(ctx, tx, all, f, parts)
 		if err != nil {
 			_ = tx.Rollback()
 			return ToolsAnalyticsResponse{}, err

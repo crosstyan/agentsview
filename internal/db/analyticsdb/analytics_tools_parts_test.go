@@ -410,6 +410,33 @@ func insertToolsCall(t *testing.T, d *Analytics, id string, ordinal int, ts stri
 	coretest.InsertMessages(t, d.DB, msg)
 }
 
+func TestToolsPartsStampRechecksOnlyMisses(t *testing.T) {
+	t.Setenv("CACHE_DIRECTORY", t.TempDir())
+	d := testDB(t)
+	ctx := t.Context()
+	f := db.AnalyticsFilter{Timezone: "UTC", From: "2025-03-01", To: "2025-03-31"}
+	for _, id := range []string{"a", "b"} {
+		coretest.InsertSession(t, d.DB, id, "project")
+		insertToolsCall(t, d, id, 0, "2025-03-10T12:00:00Z")
+	}
+	_, err := d.GetAnalyticsTools(ctx, f)
+	require.NoError(t, err)
+	insertToolsCall(t, d, "a", 1, "2025-03-11T12:00:00Z")
+
+	previous := analyticsQueryObserver
+	t.Cleanup(func() { analyticsQueryObserver = previous })
+	var scans int
+	analyticsQueryObserver = func(q string) {
+		if strings.Contains(q, "FROM sessions WHERE") && !strings.Contains(q, "json_each") {
+			scans++
+		}
+	}
+	got, err := d.GetAnalyticsTools(ctx, f)
+	require.NoError(t, err)
+	require.Equal(t, 3, got.TotalCalls)
+	require.Equal(t, 1, scans)
+}
+
 func TestToolsPartsNewProjectFilter(t *testing.T) {
 	t.Setenv("CACHE_DIRECTORY", t.TempDir())
 	d := testDB(t)

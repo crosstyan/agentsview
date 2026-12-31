@@ -27,6 +27,14 @@ func SavedPanelVersion(version, panel string, f db.AnalyticsFilter) string {
 	return version
 }
 
+func savedPanelTokens(ctx context.Context, q db.SessionExportQuerier, panel string) (common, panelToken, scope string, err error) {
+	err = q.QueryRowContext(ctx, `SELECT
+ COALESCE((SELECT value FROM archive_metadata WHERE key='dashboard_common'), ''),
+ COALESCE((SELECT value FROM archive_metadata WHERE key=?), ''),
+ COALESCE((SELECT value FROM archive_metadata WHERE key='dashboard_scope'), '')`, "dashboard_"+panel).Scan(&common, &panelToken, &scope)
+	return common, panelToken, scope, err
+}
+
 func keptAnalytics[T analyticsReport](ctx context.Context, store *Analytics, panel string, f db.AnalyticsFilter, load func(context.Context, db.AnalyticsFilter) (T, error)) (T, error) {
 	return keptAnalyticsWithIdentity(ctx, store, panel, f, func(ctx context.Context, f db.AnalyticsFilter, _ string) (T, error) {
 		return load(ctx, f)
@@ -48,11 +56,7 @@ func keptAnalyticsWithIdentity[T analyticsReport](ctx context.Context, store *An
 	slot := panel + "|" + string(key)
 	var version, savedVersion string
 	if SavedPanel(panel) {
-		var common, panelToken, scope string
-		err := store.Reader().QueryRowContext(ctx, `SELECT
- COALESCE((SELECT value FROM archive_metadata WHERE key='dashboard_common'), ''),
- COALESCE((SELECT value FROM archive_metadata WHERE key=?), ''),
- COALESCE((SELECT value FROM archive_metadata WHERE key='dashboard_scope'), '')`, "dashboard_"+panel).Scan(&common, &panelToken, &scope)
+		common, panelToken, scope, err := savedPanelTokens(ctx, store.Reader(), panel)
 		if err != nil || common == "" || panelToken == "" || (DashboardUsesMessageScope(f) && scope == "") {
 			return load(ctx, f, id)
 		}

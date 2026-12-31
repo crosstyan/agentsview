@@ -47,8 +47,8 @@ func replaceToolPart(saved, incoming kept.Part[[]ToolAnalyticsRow]) bool {
 	return incoming.Fingerprint != "" && !toolPartCovers(saved, incoming.Fingerprint, from, to)
 }
 
-func toolsToRead(ctx context.Context, q db.SessionExportQuerier, all, f db.AnalyticsFilter, parts map[string]kept.Part[[]ToolAnalyticsRow]) (map[string]toolSessionInfo, []string, error) {
-	sessions, err := toolSessions(ctx, q, all, nil, true)
+func toolsToRead(ctx context.Context, q db.SessionExportQuerier, all, f db.AnalyticsFilter, ids []string, parts map[string]kept.Part[[]ToolAnalyticsRow]) (map[string]toolSessionInfo, []string, error) {
+	sessions, err := toolSessions(ctx, q, all, ids, true)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -69,6 +69,31 @@ func toolsToRead(ctx context.Context, q db.SessionExportQuerier, all, f db.Analy
 	return sessions, missing, nil
 }
 
+func toolInputs(ctx context.Context, q db.SessionExportQuerier) [3]string {
+	common, tools, scope, err := savedPanelTokens(ctx, q, "tools")
+	if err != nil || common == "" || tools == "" || scope == "" {
+		return [3]string{}
+	}
+	return [3]string{common, tools, scope}
+}
+
+func recheckToolSessions(ctx context.Context, q db.SessionExportQuerier, all, f db.AnalyticsFilter, parts map[string]kept.Part[[]ToolAnalyticsRow], sessions map[string]toolSessionInfo, missing []string, before [3]string) (map[string]toolSessionInfo, []string, error) {
+	// Stamping alone doesn't change dashboard inputs. A concurrent sync can
+	// move calls between a saved session and one we're about to count.
+	if before == [3]string{} || before != toolInputs(ctx, q) {
+		return toolsToRead(ctx, q, all, f, nil, parts)
+	}
+	fresh, ids, err := toolsToRead(ctx, q, all, f, missing, parts)
+	if err != nil {
+		return nil, nil, err
+	}
+	for _, id := range missing {
+		delete(sessions, id)
+	}
+	maps.Copy(sessions, fresh)
+	return sessions, ids, nil
+}
+
 func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f db.AnalyticsFilter) (ToolsAnalyticsResponse, error) {
 	all, window := toolDateFilters(f)
 	key, err := json.Marshal(all, json.Deterministic(true))
@@ -82,7 +107,7 @@ func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f d
 	if err != nil {
 		return ToolsAnalyticsResponse{}, err
 	}
-	sessions, missing, err := toolsToRead(ctx, tx, all, f, parts)
+	sessions, missing, err := toolsToRead(ctx, tx, all, f, nil, parts)
 	if err != nil {
 		_ = tx.Rollback()
 		return ToolsAnalyticsResponse{}, err
@@ -92,16 +117,16 @@ func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f d
 	}
 	dirty := slices.DeleteFunc(slices.Clone(missing), func(id string) bool { return sessions[id].fingerprint != "" })
 	if len(dirty) > 0 {
+		before := toolInputs(ctx, tx)
 		_ = tx.Rollback()
 		if err := store.stampToolsSessions(ctx, dirty); err != nil && !errors.Is(err, db.ErrCacheWriteBusy) {
 			log.Printf("stamping tool sessions: %v", err)
 		}
-		// Stamping released the snapshot, so recheck versions and dates.
 		tx, err = store.BeginReadTx(ctx)
 		if err != nil {
 			return ToolsAnalyticsResponse{}, err
 		}
-		sessions, missing, err = toolsToRead(ctx, tx, all, f, parts)
+		sessions, missing, err = recheckToolSessions(ctx, tx, all, f, parts, sessions, missing, before)
 		if err != nil {
 			_ = tx.Rollback()
 			return ToolsAnalyticsResponse{}, err

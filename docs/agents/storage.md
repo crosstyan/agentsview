@@ -1655,9 +1655,9 @@ the session's calls. Message model, timestamp, and ordinal edits invalidate
 saved Tools contributions through `usage_generation`. Use one file per filter and
 timezone across all date ranges.
 Check session versions first and probe message dates only for sessions without
-current counts. Read each batch's matching sessions, versions, and calls in
-one transaction. Before saving, reread versions under the save lock and merge
-current counts from overlapping requests. Each file is capped at 128 MiB,
+current counts. After stamping, recheck versions and read all batches of calls
+in one transaction. Under the save lock, reload the file, drop deleted sessions,
+and replace only the counts this request refreshed. Each file is capped at 128 MiB,
 and all `sqlite-trends` entries share a 256 MiB budget.
 Read-only archives and disabled disk storage use
 the direct reader. SQLite also keeps the latest timezone's dashboard parts in

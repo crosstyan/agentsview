@@ -343,6 +343,42 @@ func TestToolsPartsConcurrentChangeKeepsUnchangedSessions(t *testing.T) {
 	require.Equal(t, "Write", got.ByTool[0].ToolName)
 }
 
+func TestToolsPartsAtomicRefresh(t *testing.T) {
+	t.Setenv("CACHE_DIRECTORY", t.TempDir())
+	d := testDB(t)
+	ctx := t.Context()
+	for _, id := range []string{"a", "b"} {
+		coretest.InsertSession(t, d.DB, id, "project")
+		insertToolsCall(t, d, id, 0, "2025-03-10T12:00:00Z")
+	}
+	f := db.AnalyticsFilter{Timezone: "UTC"}
+	_, err := d.analyticsTools(ctx, f)
+	require.NoError(t, err)
+	_, err = d.Writer().ExecContext(ctx, `UPDATE tool_calls SET tool_name='Before' WHERE session_id='a'`)
+	require.NoError(t, err)
+	readCalls := false
+	analyticsQueryObserver = func(q string) {
+		if strings.Contains(q, "FROM tool_calls") {
+			readCalls = true
+		}
+		if readCalls && strings.Contains(q, "FROM sessions WHERE") && !strings.Contains(q, "json_each") {
+			t.Error("refresh scanned all sessions again after reading calls")
+		}
+	}
+	t.Cleanup(func() { analyticsQueryObserver = nil })
+	defer setToolsPartsReadObserver(func(ids []string) {
+		_, err := d.Writer().ExecContext(ctx, `UPDATE tool_calls SET tool_name='After'`)
+		require.NoError(t, err)
+	})()
+	got, err := d.analyticsTools(ctx, f)
+	require.NoError(t, err)
+	var names []string
+	for _, tool := range got.ByTool {
+		names = append(names, tool.ToolName)
+	}
+	require.ElementsMatch(t, []string{"Before", "Read"}, names)
+}
+
 func insertToolsCall(t *testing.T, d *Analytics, id string, ordinal int, ts string) {
 	t.Helper()
 	msg := coretest.AsstMsgAt(id, ordinal, "call", ts)

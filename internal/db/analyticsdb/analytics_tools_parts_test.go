@@ -343,6 +343,39 @@ func TestToolsPartsConcurrentChangeKeepsUnchangedSessions(t *testing.T) {
 	require.Equal(t, "Write", got.ByTool[0].ToolName)
 }
 
+func TestToolsPartsAtomicDateProbe(t *testing.T) {
+	t.Setenv("CACHE_DIRECTORY", t.TempDir())
+	d := testDB(t)
+	ctx := t.Context()
+	f := db.AnalyticsFilter{Timezone: "UTC", From: "2025-03-01", To: "2025-03-31"}
+	coretest.InsertSession(t, d.DB, "a", "project")
+	insertToolsCall(t, d, "a", 0, "2025-03-10T12:00:00Z")
+	first, err := d.GetAnalyticsTools(ctx, f)
+	require.NoError(t, err)
+	require.Equal(t, 1, first.TotalCalls)
+	coretest.InsertSession(t, d.DB, "b", "project")
+	insertToolsCall(t, d, "b", 0, "2025-03-10T12:00:00Z")
+
+	// Move one call between sessions without changing the month's total.
+	previous := analyticsQueryObserver
+	t.Cleanup(func() { analyticsQueryObserver = previous })
+	moved := false
+	analyticsQueryObserver = func(q string) {
+		if !moved && strings.Contains(q, "FROM messages wm") {
+			_, err := d.Writer().ExecContext(ctx, `BEGIN;
+				INSERT INTO tool_calls(message_id,session_id,tool_name,category) SELECT id,session_id,'Write','Write' FROM messages WHERE session_id='a';
+				UPDATE sessions SET deleted_at='2025-03-12' WHERE id='b';
+				COMMIT;`)
+			require.NoError(t, err)
+			moved = true
+		}
+	}
+	got, err := d.GetAnalyticsTools(ctx, f)
+	require.NoError(t, err)
+	require.True(t, moved)
+	require.Equal(t, 2, got.TotalCalls)
+}
+
 func TestToolsPartsAtomicRefresh(t *testing.T) {
 	t.Setenv("CACHE_DIRECTORY", t.TempDir())
 	d := testDB(t)

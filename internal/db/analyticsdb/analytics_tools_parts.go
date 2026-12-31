@@ -55,7 +55,12 @@ func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f d
 	slot := "tools-parts|" + TrendsTimezoneKey(all) + "|" + string(key)
 	version := fmt.Sprintf("%s|%d|%d", identity, toolsPartsVersion, db.CurrentQualitySignalVersion)
 	parts := kept.LoadParts[[]ToolAnalyticsRow](&store.TrendsDisk, slot, version)
-	sessions, missing, err := toolsToRead(ctx, store.Reader(), f, parts)
+	tx, err := store.BeginReadTx(ctx)
+	if err != nil {
+		return ToolsAnalyticsResponse{}, err
+	}
+	sessions, missing, err := toolsToRead(ctx, tx, f, parts)
+	_ = tx.Rollback()
 	if err != nil {
 		return ToolsAnalyticsResponse{}, err
 	}
@@ -63,19 +68,14 @@ func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f d
 		toolsPartsAfterSessionsObserver()
 	}
 	if len(missing) > 0 {
-		var dirty []string
-		for _, id := range missing {
-			if sessions[id].fingerprint == "" {
-				dirty = append(dirty, id)
-			}
-		}
+		dirty := slices.DeleteFunc(missing, func(id string) bool { return sessions[id].fingerprint != "" })
 		if len(dirty) > 0 {
 			if err := store.stampToolsSessions(ctx, dirty); err != nil && !errors.Is(err, db.ErrCacheWriteBusy) {
 				log.Printf("stamping tool sessions: %v", err)
 			}
 		}
 		// Recheck saved counts in the same snapshot as every batch of calls.
-		tx, err := store.BeginReadTx(ctx)
+		tx, err = store.BeginReadTx(ctx)
 		if err != nil {
 			return ToolsAnalyticsResponse{}, err
 		}

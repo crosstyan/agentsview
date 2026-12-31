@@ -172,7 +172,7 @@ func TestToolsPartsRejectOldQualityVersion(t *testing.T) {
 			key, err := json.Marshal(f, json.Deterministic(true))
 			require.NoError(t, err)
 			slot := "tools-parts|" + TrendsTimezoneKey(f) + "|" + string(key)
-			kept.SaveParts(&d.TrendsDisk, slot, identity+"|"+version, []kept.Part[[]ToolAnalyticsRow]{{ID: "a", Fingerprint: sessions["a"].fingerprint, Value: rows}}, func([]ToolAnalyticsRow) int64 { return 1 })
+			kept.SaveParts(&d.TrendsDisk, slot, identity+"|"+version, []kept.Part[[]ToolAnalyticsRow]{{ID: "a", Fingerprint: sessions["a"].fingerprint, Group: "|", Value: rows}}, func([]ToolAnalyticsRow) int64 { return 1 })
 			got, err := d.GetAnalyticsTools(ctx, f)
 			require.NoError(t, err)
 			require.Equal(t, 1, got.TotalCalls)
@@ -483,7 +483,7 @@ func TestToolsPartsRollingWindow(t *testing.T) {
 	first, err := d.analyticsTools(t.Context(), f)
 	require.NoError(t, err)
 	require.Equal(t, 1, first.TotalCalls)
-	defer setToolsPartsReadObserver(func(ids []string) { t.Errorf("reread %v", ids) })()
+	defer setToolsPartsReadObserver(func(ids []string) { assert.Failf(t, "unexpected tool reads", "reread %v", ids) })()
 	f.From, f.To = now.AddDate(0, 0, -5).Format(time.DateOnly), now.AddDate(0, 0, 2).Format(time.DateOnly)
 	next, err := d.analyticsTools(t.Context(), f)
 	require.NoError(t, err)
@@ -561,7 +561,7 @@ func TestToolsPartsOverlappingDates(t *testing.T) {
 	got, err := d.analyticsTools(ctx, month)
 	require.NoError(t, err)
 	require.Equal(t, 1, got.TotalCalls)
-	toolsPartsReadObserver = func(ids []string) { t.Errorf("reread %v", ids) }
+	toolsPartsReadObserver = func(ids []string) { assert.Failf(t, "unexpected tool reads", "reread %v", ids) }
 	got, err = d.analyticsTools(ctx, year)
 	require.NoError(t, err)
 	require.Equal(t, 4, got.TotalCalls)

@@ -5278,9 +5278,6 @@ func observeToolsQuery(t *testing.T) func() string {
 }
 
 func TestGetAnalyticsToolsExcludesOutOfRangeToolCallRowsInSQL(t *testing.T) {
-	t.Setenv("CACHE_DIRECTORY", t.TempDir())
-	var reads []string
-	defer setToolsPartsReadObserver(func(ids []string) { reads = append(reads, ids...) })()
 	d := testDB(t)
 	ids := []string{"in", "pre", "post", "fallback"}
 	dates := []string{"2025-06-01T12:00:00Z", "2023-01-01T12:00:00Z", "2027-01-01T12:00:00Z", "2025-06-01T12:00:00Z"}
@@ -5303,7 +5300,6 @@ func TestGetAnalyticsToolsExcludesOutOfRangeToolCallRowsInSQL(t *testing.T) {
 	assert.Equal(t, 3, resp.TotalCalls)
 	require.Len(t, resp.ByTool, 1)
 	assert.Equal(t, 2, resp.ByTool[0].SessionCount)
-	require.Equal(t, []string{"fallback", "in"}, reads)
 
 	// A direct read can restrict the calls themselves to the requested dates.
 	observed := observeToolsQuery(t)

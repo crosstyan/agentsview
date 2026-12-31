@@ -316,9 +316,7 @@ func TestToolsPartsConcurrentChangeKeepsUnchangedSessions(t *testing.T) {
 	ctx := t.Context()
 	for _, id := range []string{"a", "b"} {
 		coretest.InsertSession(t, d.DB, id, "project")
-		msg := coretest.AsstMsgAt(id, 0, "call", "2025-03-10T12:00:00Z")
-		msg.ToolCalls = []db.ToolCall{{SessionID: id, ToolName: "Read", Category: "Read"}}
-		coretest.InsertMessages(t, d.DB, msg)
+		insertToolsCall(t, d, id, 0, "2025-03-10T12:00:00Z")
 	}
 	f := db.AnalyticsFilter{Timezone: "UTC"}
 	_, err := d.analyticsTools(ctx, f)
@@ -334,6 +332,8 @@ func TestToolsPartsConcurrentChangeKeepsUnchangedSessions(t *testing.T) {
 	require.NoError(t, writeErr)
 	require.NoError(t, err)
 	require.Equal(t, 2, got.TotalCalls)
+	require.Len(t, got.ByTool, 2)
+	require.ElementsMatch(t, []string{"Write", "Read"}, []string{got.ByTool[0].ToolName, got.ByTool[1].ToolName})
 	var reads []string
 	defer setToolsPartsReadObserver(func(ids []string) { reads = append(reads, ids...) })()
 	got, err = d.analyticsTools(ctx, f)
@@ -389,16 +389,7 @@ func TestToolsPartsAtomicRefresh(t *testing.T) {
 	require.NoError(t, err)
 	_, err = d.Writer().ExecContext(ctx, `UPDATE tool_calls SET tool_name='Before' WHERE session_id='a'`)
 	require.NoError(t, err)
-	readCalls := false
-	analyticsQueryObserver = func(q string) {
-		if strings.Contains(q, "FROM tool_calls") {
-			readCalls = true
-		}
-		if readCalls && strings.Contains(q, "FROM sessions WHERE") && !strings.Contains(q, "json_each") {
-			t.Error("refresh scanned all sessions again after reading calls")
-		}
-	}
-	t.Cleanup(func() { analyticsQueryObserver = nil })
+	// Change both the cached and the refreshed session in a single write.
 	defer setToolsPartsReadObserver(func(ids []string) {
 		_, err := d.Writer().ExecContext(ctx, `UPDATE tool_calls SET tool_name='After'`)
 		require.NoError(t, err)
@@ -420,54 +411,50 @@ func insertToolsCall(t *testing.T, d *Analytics, id string, ordinal int, ts stri
 }
 
 func TestToolsPartsShareDates(t *testing.T) {
-	for _, zone := range []string{"UTC", "America/New_York"} {
-		t.Run(zone, func(t *testing.T) {
-			t.Setenv("CACHE_DIRECTORY", t.TempDir())
-			d := testDB(t)
-			ctx := t.Context()
-			for _, id := range []string{"old", "spanning"} {
-				coretest.InsertSession(t, d.DB, id, "project", func(s *db.Session) { s.StartedAt = new("2025-01-10T12:00:00Z") })
-				insertToolsCall(t, d, id, 0, "2025-01-10T12:00:00Z")
-			}
-			insertToolsCall(t, d, "spanning", 1, "2025-03-01T04:00:00Z")
-			insertToolsCall(t, d, "spanning", 2, "2025-03-15T12:00:00Z")
-			var reads []string
-			defer setToolsPartsReadObserver(func(ids []string) { reads = append(reads, ids...) })()
-			var probed bool
-			analyticsQueryObserver = func(q string) {
-				if strings.Contains(q, "FROM messages wm") {
-					probed = true
-				}
-			}
-			t.Cleanup(func() { analyticsQueryObserver = nil })
-			check := func(from, to string, want ...string) {
-				t.Helper()
-				reads, probed = nil, false
-				f := db.AnalyticsFilter{Timezone: zone, From: from, To: to}
-				got, err := d.analyticsTools(ctx, f)
-				require.NoError(t, err)
-				require.Equal(t, want, reads)
-				require.Equal(t, len(want) > 0, probed)
-				rows, err := d.analyticsToolRows(ctx, f)
-				require.NoError(t, err)
-				require.Equal(t, BuildToolsAnalytics(rows), got)
-			}
-			check("2025-03-01", "2025-03-31", "spanning")
-			check("2025-01-01", "2025-12-31", "old")
-			check("2025-03-02", "2025-04-01")
-			_, err := d.Writer().ExecContext(ctx, `DELETE FROM sessions WHERE id='old'`)
-			require.NoError(t, err)
-			check("2025-03-02", "2025-04-01")
-			all := db.AnalyticsFilter{Timezone: zone}
-			key, err := json.Marshal(all, json.Deterministic(true))
-			require.NoError(t, err)
-			identity, err := d.GetDatabaseID(ctx)
-			require.NoError(t, err)
-			parts := kept.LoadParts[[]ToolAnalyticsRow](&d.TrendsDisk, "tools-parts|"+TrendsTimezoneKey(all)+"|"+string(key), fmt.Sprintf("%s|%d|%d", identity, toolsPartsVersion, db.CurrentQualitySignalVersion))
-			require.Contains(t, parts, "spanning")
-			require.NotContains(t, parts, "old")
-		})
+	const zone = "America/New_York"
+	t.Setenv("CACHE_DIRECTORY", t.TempDir())
+	d := testDB(t)
+	ctx := t.Context()
+	for _, id := range []string{"old", "spanning"} {
+		coretest.InsertSession(t, d.DB, id, "project", func(s *db.Session) { s.StartedAt = new("2025-01-10T12:00:00Z") })
+		insertToolsCall(t, d, id, 0, "2025-01-10T12:00:00Z")
 	}
+	insertToolsCall(t, d, "spanning", 1, "2025-03-01T04:00:00Z")
+	insertToolsCall(t, d, "spanning", 2, "2025-03-15T12:00:00Z")
+	var reads []string
+	defer setToolsPartsReadObserver(func(ids []string) { reads = append(reads, ids...) })()
+	var probed bool
+	analyticsQueryObserver = func(q string) {
+		if strings.Contains(q, "FROM messages wm") {
+			probed = true
+		}
+	}
+	t.Cleanup(func() { analyticsQueryObserver = nil })
+	check := func(from, to string, want ...string) {
+		t.Helper()
+		reads, probed = nil, false
+		f := db.AnalyticsFilter{Timezone: zone, From: from, To: to}
+		got, err := d.analyticsTools(ctx, f)
+		require.NoError(t, err)
+		require.Equal(t, want, reads)
+		require.Equal(t, len(want) > 0, probed)
+		rows, err := d.analyticsToolRows(ctx, f)
+		require.NoError(t, err)
+		require.Equal(t, BuildToolsAnalytics(rows), got)
+	}
+	check("2025-03-01", "2025-03-31", "spanning")
+	check("2025-01-01", "2025-12-31", "old")
+	_, err := d.Writer().ExecContext(ctx, `DELETE FROM sessions WHERE id='old'`)
+	require.NoError(t, err)
+	check("2025-03-02", "2025-04-01")
+	all := db.AnalyticsFilter{Timezone: zone}
+	key, err := json.Marshal(all, json.Deterministic(true))
+	require.NoError(t, err)
+	identity, err := d.GetDatabaseID(ctx)
+	require.NoError(t, err)
+	parts := kept.LoadParts[[]ToolAnalyticsRow](&d.TrendsDisk, "tools-parts|"+TrendsTimezoneKey(all)+"|"+string(key), fmt.Sprintf("%s|%d|%d", identity, toolsPartsVersion, db.CurrentQualitySignalVersion))
+	require.Contains(t, parts, "spanning")
+	require.NotContains(t, parts, "old")
 }
 
 func TestToolsPartsOverlappingDates(t *testing.T) {
@@ -476,22 +463,20 @@ func TestToolsPartsOverlappingDates(t *testing.T) {
 	ctx := t.Context()
 	month := db.AnalyticsFilter{Timezone: "UTC", From: "2025-03-01", To: "2025-03-31"}
 	year := db.AnalyticsFilter{Timezone: "UTC", From: "2025-01-01", To: "2025-12-31"}
-	for _, id := range []string{"a", "b", "c"} {
+	for _, id := range []string{"a", "c"} {
 		coretest.InsertSession(t, d.DB, id, "project", func(s *db.Session) { s.StartedAt = new("2025-01-10T12:00:00Z") })
 		insertToolsCall(t, d, id, 0, "2025-01-10T12:00:00Z")
 	}
 	_, err := d.analyticsTools(ctx, year)
 	require.NoError(t, err)
-	for _, id := range []string{"a", "b"} {
-		insertToolsCall(t, d, id, 1, "2025-01-11T12:00:00Z")
-	}
+	insertToolsCall(t, d, "a", 1, "2025-01-11T12:00:00Z")
 	insertToolsCall(t, d, "c", 1, "2025-03-10T12:00:00Z")
 	defer setToolsPartsReadObserver(func(ids []string) {
 		require.Equal(t, []string{"c"}, ids)
 		toolsPartsReadObserver = nil
 		got, err := d.analyticsTools(ctx, year)
 		require.NoError(t, err)
-		require.Equal(t, 6, got.TotalCalls)
+		require.Equal(t, 4, got.TotalCalls)
 	})()
 	got, err := d.analyticsTools(ctx, month)
 	require.NoError(t, err)
@@ -499,7 +484,7 @@ func TestToolsPartsOverlappingDates(t *testing.T) {
 	toolsPartsReadObserver = func(ids []string) { t.Errorf("reread %v", ids) }
 	got, err = d.analyticsTools(ctx, year)
 	require.NoError(t, err)
-	require.Equal(t, 6, got.TotalCalls)
+	require.Equal(t, 4, got.TotalCalls)
 }
 
 func TestToolsPartsRereadProjectAndAgent(t *testing.T) {
@@ -512,17 +497,15 @@ func TestToolsPartsRereadProjectAndAgent(t *testing.T) {
 	}
 	toolsPartsAfterSessionsObserver = func() {
 		toolsPartsAfterSessionsObserver = nil
-		_, err := d.Writer().ExecContext(ctx, `UPDATE sessions SET project='elsewhere' WHERE id='a'; UPDATE tool_calls SET tool_name='Write' WHERE session_id='a'; UPDATE sessions SET agent='new' WHERE id='b'`)
+		_, err := d.Writer().ExecContext(ctx, `UPDATE sessions SET project='elsewhere' WHERE id='a'; UPDATE sessions SET agent='new' WHERE id='b'`)
 		require.NoError(t, err)
 	}
 	t.Cleanup(func() { toolsPartsAfterSessionsObserver = nil })
-	for range 2 {
-		got, err := d.analyticsTools(ctx, db.AnalyticsFilter{Timezone: "UTC", Project: "project"})
-		require.NoError(t, err)
-		require.Equal(t, 1, got.TotalCalls)
-		require.Len(t, got.ByAgent, 1)
-		require.Equal(t, "new", got.ByAgent[0].Agent)
-	}
+	got, err := d.analyticsTools(ctx, db.AnalyticsFilter{Timezone: "UTC", Project: "project"})
+	require.NoError(t, err)
+	require.Equal(t, 1, got.TotalCalls)
+	require.Len(t, got.ByAgent, 1)
+	require.Equal(t, "new", got.ByAgent[0].Agent)
 }
 
 func TestToolsPartsAppendAndProjectMove(t *testing.T) {

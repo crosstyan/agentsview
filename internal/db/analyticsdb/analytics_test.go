@@ -5278,7 +5278,9 @@ func observeToolsQuery(t *testing.T) func() string {
 }
 
 func TestGetAnalyticsToolsExcludesOutOfRangeToolCallRowsInSQL(t *testing.T) {
-	observed := observeToolsQuery(t)
+	t.Setenv("CACHE_DIRECTORY", t.TempDir())
+	var reads []string
+	defer setToolsPartsReadObserver(func(ids []string) { reads = append(reads, ids...) })()
 	d := testDB(t)
 	ids := []string{"in", "pre", "post", "fallback"}
 	dates := []string{"2025-06-01T12:00:00Z", "2023-01-01T12:00:00Z", "2027-01-01T12:00:00Z", "2025-06-01T12:00:00Z"}
@@ -5301,12 +5303,16 @@ func TestGetAnalyticsToolsExcludesOutOfRangeToolCallRowsInSQL(t *testing.T) {
 	assert.Equal(t, 3, resp.TotalCalls)
 	require.Len(t, resp.ByTool, 1)
 	assert.Equal(t, 2, resp.ByTool[0].SessionCount)
-	t.Logf("TotalCalls == %d; sessions == %d", resp.TotalCalls, resp.ByTool[0].SessionCount)
+	require.Equal(t, []string{"fallback", "in"}, reads)
+
+	// A direct read can restrict the calls themselves to the requested dates.
+	observed := observeToolsQuery(t)
+	rows, err := d.analyticsToolRows(t.Context(), f)
+	require.NoError(t, err)
+	require.Equal(t, resp, BuildToolsAnalytics(rows))
 	from, to := f.MessageWindowBoundsUTC()
 	windowPred, _ := db.AnalyticsMessageWindowPred("m.timestamp", from, to)
-	assert.Contains(t, observed(), windowPred,
-		"production tool query must carry the message window predicate")
-	t.Log("production tool query carried the message window predicate; TotalCalls == 3; sessions == 2")
+	assert.Contains(t, observed(), windowPred)
 }
 
 func TestGetAnalyticsToolsLocalDayBoundaries(t *testing.T) {

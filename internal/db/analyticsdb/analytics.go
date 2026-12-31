@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"database/sql"
+	"encoding/json/v2"
 	"errors"
 	"fmt"
 	"log"
@@ -1053,10 +1054,6 @@ const (
 )
 
 // Read-only archives and bulk imports can lack the metadata index.
-func (store *Analytics) queryAnalyticsTools(ctx context.Context, q string, args []any) (*sql.Rows, error) {
-	return queryAnalyticsTools(ctx, store.Reader(), q, args)
-}
-
 func queryAnalyticsTools(ctx context.Context, querier db.SessionExportQuerier, q string, args []any) (*sql.Rows, error) {
 	rows, err := querier.QueryContext(ctx, q, args...)
 	sqliteErr, ok := errors.AsType[sqlite3.Error](err)
@@ -2616,9 +2613,7 @@ func (store *Analytics) analyticsToolsWithIdentity(ctx context.Context, f db.Ana
 			}
 		}
 		if identity != nil && *identity != "" {
-			if result, handled, err := store.toolsFromParts(ctx, *identity, f); handled {
-				return result, err
-			}
+			return store.toolsFromParts(ctx, *identity, f)
 		}
 	}
 	rows, err := store.analyticsToolRows(ctx, f)
@@ -2627,13 +2622,12 @@ func (store *Analytics) analyticsToolsWithIdentity(ctx context.Context, f db.Ana
 
 type toolSessionInfo struct {
 	ts, agent, project, fingerprint string
-	toolsGeneration                 *string
 }
 
 func (store *Analytics) analyticsToolRows(
 	ctx context.Context, f db.AnalyticsFilter,
 ) ([]ToolAnalyticsRow, error) {
-	sessions, err := store.toolSessions(ctx, f, false)
+	sessions, err := toolSessions(ctx, store.Reader(), f, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -2642,28 +2636,36 @@ func (store *Analytics) analyticsToolRows(
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	return store.toolRowsFor(ctx, f, sessions, ids)
+	return toolRowsFor(ctx, store.Reader(), f, sessions, ids)
 }
 
-const toolsSessionFingerprintSQL = `json_array(COALESCE(usage_generation, ''), COALESCE(quality_signal_version, ''), COALESCE(agent, ''), COALESCE(started_at, ''), COALESCE(created_at, ''), tools_generation)`
+const toolsSessionFingerprintSQL = `CASE WHEN tools_generation IS NULL THEN '' ELSE json_array(COALESCE(usage_generation, ''), COALESCE(quality_signal_version, ''), COALESCE(agent, ''), COALESCE(started_at, ''), COALESCE(created_at, ''), tools_generation) END`
 
-func (store *Analytics) toolSessions(ctx context.Context, f db.AnalyticsFilter, withFingerprint bool) (map[string]toolSessionInfo, error) {
+func toolSessions(ctx context.Context, q db.SessionExportQuerier, f db.AnalyticsFilter, ids []string, withFingerprint bool) (map[string]toolSessionInfo, error) {
 	dateCol := "COALESCE(NULLIF(started_at, ''), created_at)"
 	where, args := f.BuildWhereWithoutDate()
+	if ids != nil {
+		encoded, err := json.Marshal(ids)
+		if err != nil {
+			return nil, err
+		}
+		where += " AND sessions.id IN (SELECT value FROM json_each(?))"
+		args = append(args, string(encoded))
+	}
 	if pred, windowArgs := f.ToolSessionWindowSQL(dateCol, "sessions.id"); pred != "" {
 		where += " AND " + pred
 		args = append(args, windowArgs...)
 	}
 
 	// Fetch filtered session IDs and their metadata.
-	fingerprint, generation := `''`, `NULL`
+	fingerprint := `''`
 	if withFingerprint {
 		fingerprint = toolsSessionFingerprintSQL
-		generation = `tools_generation`
 	}
-	sessQ := `SELECT id, ` + dateCol + `, agent, project, ` + fingerprint + `, ` + generation + ` FROM sessions WHERE ` + where
+	sessQ := `SELECT id, ` + dateCol + `, agent, project, ` + fingerprint + ` FROM sessions WHERE ` + where
 
-	sessRows, err := store.Reader().QueryContext(ctx, sessQ, args...)
+	observeAnalyticsQuery(sessQ)
+	sessRows, err := q.QueryContext(ctx, sessQ, args...)
 	if err != nil {
 		return nil,
 			fmt.Errorf("querying tool sessions: %w", err)
@@ -2674,12 +2676,11 @@ func (store *Analytics) toolSessions(ctx context.Context, f db.AnalyticsFilter, 
 
 	for sessRows.Next() {
 		var id, ts, agent, project, fingerprint string
-		var generation *string
-		if err := sessRows.Scan(&id, &ts, &agent, &project, &fingerprint, &generation); err != nil {
+		if err := sessRows.Scan(&id, &ts, &agent, &project, &fingerprint); err != nil {
 			return nil,
 				fmt.Errorf("scanning tool session: %w", err)
 		}
-		sessionMap[id] = toolSessionInfo{ts: ts, agent: agent, project: project, fingerprint: fingerprint, toolsGeneration: generation}
+		sessionMap[id] = toolSessionInfo{ts: ts, agent: agent, project: project, fingerprint: fingerprint}
 	}
 	if err := sessRows.Err(); err != nil {
 		return nil,
@@ -2689,14 +2690,14 @@ func (store *Analytics) toolSessions(ctx context.Context, f db.AnalyticsFilter, 
 	return sessionMap, nil
 }
 
-func (store *Analytics) toolRowsFor(ctx context.Context, f db.AnalyticsFilter, sessionMap map[string]toolSessionInfo, sessionIDs []string) ([]ToolAnalyticsRow, error) {
+func toolRowsFor(ctx context.Context, querier db.SessionExportQuerier, f db.AnalyticsFilter, sessionMap map[string]toolSessionInfo, sessionIDs []string) ([]ToolAnalyticsRow, error) {
 	if len(sessionIDs) == 0 {
 		return nil, nil
 	}
 
 	// On large archives SQLite can choose rowid lookups that read message bodies.
 	// Older read-only archives and daemons awaiting maintenance may lack the index.
-	useMetadataIndex, err := db.IndexHasColumns(ctx, store.Reader(), "idx_messages_analytics_metadata", analyticsMetadataIndexColumns)
+	useMetadataIndex, err := db.IndexHasColumns(ctx, querier, "idx_messages_analytics_metadata", analyticsMetadataIndexColumns)
 	if err != nil {
 		return nil, err
 	}
@@ -2725,7 +2726,7 @@ func (store *Analytics) toolRowsFor(ctx context.Context, f db.AnalyticsFilter, s
 			}
 			q := analyticsToolsQuery(ph, modelPred, windowPred, useMetadataIndex, groupExpr)
 			observeAnalyticsQuery(q)
-			rows, qErr := store.queryAnalyticsTools(ctx, q, chunkArgs)
+			rows, qErr := queryAnalyticsTools(ctx, querier, q, chunkArgs)
 			if qErr != nil {
 				return fmt.Errorf(
 					"querying tool_calls: %w", qErr,

@@ -1652,9 +1652,14 @@ SQLite retains per-session Dashboard Tools contributions on disk and uses
 `tools_generation` to refresh sessions when tool calls change. Relevant call
 writes set the token to null once; a refresh assigns a new token before reading
 the session's calls. Message model, timestamp, and ordinal edits invalidate
-saved Tools contributions through `usage_generation`. Each filter combination
-has its own entry. Each file is capped at 128 MiB, and all `sqlite-trends`
-entries share a 256 MiB budget. Read-only archives and disabled disk storage use
+saved Tools contributions through `usage_generation`. Use one file per filter and
+timezone across all date ranges.
+Check session versions first and probe message dates only for sessions without
+current counts. Read each batch's matching sessions, versions, and calls in
+one transaction. Before saving, reread versions under the save lock and merge
+current counts from overlapping requests. Each file is capped at 128 MiB,
+and all `sqlite-trends` entries share a 256 MiB budget.
+Read-only archives and disabled disk storage use
 the direct reader. SQLite also keeps the latest timezone's dashboard parts in
 memory under an estimated 64 MiB budget, evicting least recently used sessions
 first.

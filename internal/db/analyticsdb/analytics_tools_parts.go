@@ -5,7 +5,9 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
-	"sort"
+	"log"
+	"maps"
+	"slices"
 
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/kept"
@@ -15,167 +17,156 @@ import (
 const toolsPartsVersion = 3
 
 var (
-	toolsPartsReadObserver             func([]string)
-	toolsPartsAfterSessionsObserver    func()
-	toolsPartsBeforeValidationObserver func()
+	toolsPartsReadObserver          func([]string)
+	toolsPartsAfterSessionsObserver func()
 )
 
-func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f db.AnalyticsFilter) (ToolsAnalyticsResponse, bool, error) {
-	// These tokens cover session selection and Tools inputs during the fill.
-	readTokens := func() ([3]string, error) {
-		var tokens [3]string
-		err := store.Reader().QueryRowContext(ctx, `SELECT
- COALESCE((SELECT value FROM archive_metadata WHERE key='dashboard_common'), ''),
- COALESCE((SELECT value FROM archive_metadata WHERE key='dashboard_tools'), ''),
- COALESCE((SELECT value FROM archive_metadata WHERE key='dashboard_scope'), '')`).Scan(&tokens[0], &tokens[1], &tokens[2])
-		return tokens, err
-	}
-	before, err := readTokens()
-	if err != nil {
-		return ToolsAnalyticsResponse{}, false, err
-	}
-	if before[0] == "" || before[1] == "" || before[2] == "" {
-		return ToolsAnalyticsResponse{}, false, nil
-	}
-	sessions, err := store.toolSessions(ctx, f, true)
-	if err != nil {
-		return ToolsAnalyticsResponse{}, false, err
-	}
-	if toolsPartsAfterSessionsObserver != nil {
-		toolsPartsAfterSessionsObserver()
-	}
-	var dirty []string
-	for id, session := range sessions {
-		if session.toolsGeneration == nil {
-			dirty = append(dirty, id)
-		}
-	}
-	if len(dirty) > 0 {
-		fingerprints, err := store.stampToolsSessions(ctx, dirty)
-		if err != nil {
-			return ToolsAnalyticsResponse{}, false, err
-		}
-		for _, id := range dirty {
-			session := sessions[id]
-			session.fingerprint = fingerprints[id]
-			sessions[id] = session
-		}
-	}
+func toolVersions(sessions map[string]toolSessionInfo) map[string]string {
 	versions := make(map[string]string, len(sessions))
 	for id, session := range sessions {
 		versions[id] = session.fingerprint
 	}
-	key, err := json.Marshal(f, json.Deterministic(true))
+	return versions
+}
+
+func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f db.AnalyticsFilter) (ToolsAnalyticsResponse, error) {
+	all := f
+	all.From, all.To = "", ""
+	sessions, err := toolSessions(ctx, store.Reader(), all, nil, true)
 	if err != nil {
-		return ToolsAnalyticsResponse{}, true, err
+		return ToolsAnalyticsResponse{}, err
 	}
-	slot := "tools-parts|" + TrendsTimezoneKey(f) + "|" + string(key)
+	if toolsPartsAfterSessionsObserver != nil {
+		toolsPartsAfterSessionsObserver()
+	}
+	key, err := json.Marshal(all, json.Deterministic(true))
+	if err != nil {
+		return ToolsAnalyticsResponse{}, err
+	}
+	slot := "tools-parts|" + TrendsTimezoneKey(all) + "|" + string(key)
 	version := fmt.Sprintf("%s|%d|%d", identity, toolsPartsVersion, db.CurrentQualitySignalVersion)
 	parts := kept.LoadParts[[]ToolAnalyticsRow](&store.TrendsDisk, slot, version)
-	changed := kept.StaleParts(parts, versions)
-	ids := make([]string, 0, len(changed))
-	for id := range changed {
-		delete(parts, id)
-		if _, ok := versions[id]; ok {
-			ids = append(ids, id)
+	var missing []string
+	removed := false
+	for id := range kept.StaleParts(parts, toolVersions(sessions)) {
+		if _, ok := parts[id]; ok {
+			delete(parts, id)
+			removed = true
+		}
+		if _, ok := sessions[id]; ok {
+			missing = append(missing, id)
 		}
 	}
-	sort.Strings(ids)
-	if len(ids) > 0 {
-		if toolsPartsReadObserver != nil {
-			toolsPartsReadObserver(ids)
-		}
-		rows, err := store.toolRowsFor(ctx, f, sessions, ids)
+	// Only unsaved sessions need a message probe for calls outside their start date.
+	if len(missing) > 0 && (f.From != "" || f.To != "") {
+		window, err := toolSessions(ctx, store.Reader(), f, missing, false)
 		if err != nil {
-			return ToolsAnalyticsResponse{}, true, err
+			return ToolsAnalyticsResponse{}, err
 		}
-		for _, id := range ids {
-			parts[id] = kept.Part[[]ToolAnalyticsRow]{ID: id, Fingerprint: versions[id]}
-		}
-		for _, row := range rows {
-			part := parts[row.SessionID]
-			part.Value = append(part.Value, row)
-			parts[row.SessionID] = part
-		}
+		missing = slices.Collect(maps.Keys(window))
 	}
-	if toolsPartsBeforeValidationObserver != nil {
-		toolsPartsBeforeValidationObserver()
-	}
-	latest, err := readTokens()
-	if err != nil {
-		return ToolsAnalyticsResponse{}, false, err
-	}
-	if before != latest {
-		return ToolsAnalyticsResponse{}, false, nil
-	}
-	if len(changed) > 0 {
-		saved := make([]kept.Part[[]ToolAnalyticsRow], 0, len(parts))
-		for _, part := range parts {
-			for i := range part.Value {
-				part.Value[i].Project = ""
-				part.Value[i].Ordinal = nil
+	if len(missing) > 0 {
+		slices.Sort(missing)
+		var dirty []string
+		for _, id := range missing {
+			if sessions[id].fingerprint == "" {
+				dirty = append(dirty, id)
 			}
-			saved = append(saved, part)
 		}
-		kept.SaveParts(&store.TrendsDisk, slot, version, saved, func(rows []ToolAnalyticsRow) int64 {
-			var size int64
+		if len(dirty) > 0 {
+			if err := store.stampToolsSessions(ctx, dirty); err != nil && !errors.Is(err, db.ErrCacheWriteBusy) {
+				log.Printf("stamping tool sessions: %v", err)
+			}
+		}
+		if toolsPartsReadObserver != nil {
+			toolsPartsReadObserver(missing)
+		}
+		// Keep each session's version and calls together without pinning the WAL across batches.
+		err = db.QueryChunked(missing, func(ids []string) error {
+			tx, err := store.BeginReadTx(ctx)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = tx.Rollback() }()
+			batch, err := toolSessions(ctx, tx, all, ids, true)
+			if err != nil {
+				return err
+			}
+			rows, err := toolRowsFor(ctx, tx, all, batch, ids)
+			if err != nil {
+				return err
+			}
+			for id, session := range batch {
+				sessions[id] = session
+				parts[id] = kept.Part[[]ToolAnalyticsRow]{ID: id, Fingerprint: session.fingerprint}
+			}
 			for _, row := range rows {
-				size += int64(256 + len(row.SessionID) + len(row.Agent) + len(row.ToolName) + len(row.Category) + len(row.Date))
+				id := row.SessionID
+				row.SessionID, row.Agent, row.Project, row.Ordinal = "", "", "", nil
+				part := parts[id]
+				part.Value = append(part.Value, row)
+				parts[id] = part
 			}
-			return size
+			return nil
 		})
+		if err != nil {
+			return ToolsAnalyticsResponse{}, err
+		}
 	}
-	ids = ids[:0]
-	for id := range versions {
-		ids = append(ids, id)
+	if removed || len(missing) > 0 {
+		store.saveToolsParts(ctx, all, slot, version, parts)
 	}
-	sort.Strings(ids)
 	var rows []ToolAnalyticsRow
-	for _, id := range ids {
-		rows = append(rows, parts[id].Value...)
+	for _, id := range slices.Sorted(maps.Keys(parts)) {
+		for _, row := range parts[id].Value {
+			if db.InDateRange(row.Date, f.From, f.To) {
+				row.SessionID, row.Agent = id, sessions[id].agent
+				rows = append(rows, row)
+			}
+		}
 	}
-	return BuildToolsAnalytics(rows), true, nil
+	return BuildToolsAnalytics(rows), nil
+}
+
+func (store *Analytics) saveToolsParts(ctx context.Context, all db.AnalyticsFilter, slot, version string, parts map[string]kept.Part[[]ToolAnalyticsRow]) {
+	store.toolsSaveMu.Lock()
+	defer store.toolsSaveMu.Unlock()
+	sessions, err := toolSessions(ctx, store.Reader(), all, nil, true)
+	if err != nil {
+		return
+	}
+	versions := toolVersions(sessions)
+	// A concurrent fill may have saved other dates or a newer version of a session.
+	merged := kept.LoadParts[[]ToolAnalyticsRow](&store.TrendsDisk, slot, version)
+	for id := range kept.StaleParts(merged, versions) {
+		delete(merged, id)
+		if part, ok := parts[id]; ok && part.Fingerprint != "" && part.Fingerprint == versions[id] {
+			merged[id] = part
+		}
+	}
+	kept.SaveParts(&store.TrendsDisk, slot, version, slices.Collect(maps.Values(merged)), func(rows []ToolAnalyticsRow) int64 {
+		var size int64
+		for _, row := range rows {
+			size += int64(32 + len(row.ToolName) + len(row.Category) + len(row.Date))
+		}
+		return size
+	})
 }
 
 // stampToolsSessions assigns a fresh token only to selected dirty sessions.
-func (store *Analytics) stampToolsSessions(ctx context.Context, ids []string) (map[string]string, error) {
+func (store *Analytics) stampToolsSessions(ctx context.Context, ids []string) error {
 	encoded, err := json.Marshal(ids)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	tx, release, err := store.BeginCacheWrite(ctx)
-	if errors.Is(err, db.ErrCacheWriteBusy) {
-		return nil, nil
-	}
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer release()
 	defer func() { _ = tx.Rollback() }()
 	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET tools_generation=lower(hex(randomblob(16))) WHERE id IN (SELECT value FROM json_each(?)) AND tools_generation IS NULL`, string(encoded)); err != nil {
-		return nil, err
+		return err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT id, `+toolsSessionFingerprintSQL+` FROM sessions WHERE id IN (SELECT value FROM json_each(?)) AND tools_generation IS NOT NULL`, string(encoded))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = rows.Close() }()
-	fingerprints := make(map[string]string, len(ids))
-	for rows.Next() {
-		var id, fingerprint string
-		if err := rows.Scan(&id, &fingerprint); err != nil {
-			return nil, err
-		}
-		fingerprints[id] = fingerprint
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return fingerprints, nil
+	return tx.Commit()
 }

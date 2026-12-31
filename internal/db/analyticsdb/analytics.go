@@ -2636,7 +2636,7 @@ func (store *Analytics) analyticsToolRows(
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	return toolRowsFor(ctx, store.Reader(), f, sessions, ids)
+	return toolRowsFor(ctx, store.Reader(), f, f, sessions, ids)
 }
 
 const toolsSessionFingerprintSQL = `CASE WHEN tools_generation IS NULL THEN '' ELSE json_array(COALESCE(usage_generation, ''), COALESCE(quality_signal_version, ''), COALESCE(agent, ''), COALESCE(started_at, ''), COALESCE(created_at, ''), tools_generation) END`
@@ -2690,7 +2690,7 @@ func toolSessions(ctx context.Context, q db.SessionExportQuerier, f db.Analytics
 	return sessionMap, nil
 }
 
-func toolRowsFor(ctx context.Context, querier db.SessionExportQuerier, f db.AnalyticsFilter, sessionMap map[string]toolSessionInfo, sessionIDs []string) ([]ToolAnalyticsRow, error) {
+func toolRowsFor(ctx context.Context, querier db.SessionExportQuerier, f, requested db.AnalyticsFilter, sessionMap map[string]toolSessionInfo, sessionIDs []string) ([]ToolAnalyticsRow, error) {
 	if len(sessionIDs) == 0 {
 		return nil, nil
 	}
@@ -2721,7 +2721,7 @@ func toolRowsFor(ctx context.Context, querier db.SessionExportQuerier, f db.Anal
 			chunkArgs = append(chunkArgs, windowArgs...)
 			groupExpr := sqliteAnalyticsMinuteKey()
 			if !f.HasTimeFilter() {
-				groupExpr = sqliteToolsDateKey(f)
+				groupExpr = sqliteToolsDateKey(requested)
 				chunkArgs = append(chunkArgs, f.Timezone)
 			}
 			q := analyticsToolsQuery(ph, modelPred, windowPred, useMetadataIndex, groupExpr)

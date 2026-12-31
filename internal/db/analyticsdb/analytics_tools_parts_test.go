@@ -410,6 +410,37 @@ func insertToolsCall(t *testing.T, d *Analytics, id string, ordinal int, ts stri
 	coretest.InsertMessages(t, d.DB, msg)
 }
 
+func TestToolsPartsNewProjectFilter(t *testing.T) {
+	t.Setenv("CACHE_DIRECTORY", t.TempDir())
+	d := testDB(t)
+	ctx := t.Context()
+	coretest.InsertSession(t, d.DB, "a", "project")
+	insertToolsCall(t, d, "a", 0, "2025-03-10T12:00:00Z")
+	f := db.AnalyticsFilter{Timezone: "America/New_York", From: "2025-03-01", To: "2025-03-31"}
+	_, err := d.GetAnalyticsTools(ctx, f)
+	require.NoError(t, err)
+
+	// The first fill stamped the session, but the new filter needs its own counts.
+	f.Project = "project"
+	probes := 0
+	var query string
+	previous := analyticsQueryObserver
+	t.Cleanup(func() { analyticsQueryObserver = previous })
+	analyticsQueryObserver = func(q string) {
+		if strings.Contains(q, "FROM messages wm") {
+			probes++
+		}
+		if strings.Contains(q, "FROM tool_calls") {
+			query = q
+		}
+	}
+	got, err := d.GetAnalyticsTools(ctx, f)
+	require.NoError(t, err)
+	require.Equal(t, 1, got.TotalCalls)
+	assert.Equal(t, 1, probes)
+	assert.Contains(t, query, "strftime('%Y-%m-%d'")
+}
+
 func TestToolsPartsShareDates(t *testing.T) {
 	const zone = "America/New_York"
 	t.Setenv("CACHE_DIRECTORY", t.TempDir())

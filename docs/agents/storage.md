@@ -1422,7 +1422,7 @@ SQLite and native PostgreSQL track the inputs to Tools, Velocity, and Signals
 with separate change tokens. A score-only edit refreshes Signals while Tools and
 Velocity remain reusable. SQLite and native PostgreSQL save these results per
 selection and timezone; hosted PostgreSQL reads them fresh. The entries share
-the existing 256 MiB Trends disk budget. PostgreSQL also retains finished
+the Trends disk budget of 1 GiB on SQLite and 256 MiB on PostgreSQL. PostgreSQL also retains finished
 Signals in memory. Active-since selections are not saved.
 
 SQLite invalidates Trends with its usage and analytics revisions. PostgreSQL
@@ -1657,8 +1657,8 @@ timezone across all date ranges.
 Check session versions first and probe message dates only for sessions without
 current counts. After stamping, recheck versions and read all batches of calls
 in one transaction. Under the save lock, reload the file, drop deleted sessions,
-and replace only the counts this request refreshed. Each file is capped at 128 MiB,
-and all `sqlite-trends` entries share a 256 MiB budget.
+and replace only the counts this request refreshed. Each file is capped at 512 MiB,
+and all `sqlite-trends` entries share a 1 GiB budget.
 Read-only archives and disabled disk storage use
 the direct reader. SQLite also keeps the latest timezone's dashboard parts in
 memory under an estimated 64 MiB budget, evicting least recently used sessions

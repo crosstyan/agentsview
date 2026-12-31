@@ -12,7 +12,7 @@ func (db *DB) TrendsPartsDisk() {
 			return
 		}
 		sum := sha256.Sum256([]byte(db.Path()))
-		if db.TrendsDisk.Open("sqlite-trends", hex.EncodeToString(sum[:8]), 128<<20, 256<<20) == nil {
+		if db.TrendsDisk.Open("sqlite-trends", hex.EncodeToString(sum[:8]), 512<<20, 1<<30) == nil {
 			db.TrendsDisk.Sweep(time.Now())
 		}
 	})

@@ -37,7 +37,7 @@ func StaleParts[T any](parts map[string]Part[T], versions map[string]string) map
 }
 
 func SaveParts[T any](disk *Disk, slot, version string, rows []Part[T], size func(T) int64) {
-	if data, err := EncodeRows(rows, 128<<20, func(part Part[T]) int64 {
+	if data, err := EncodeRows(rows, 512<<20, func(part Part[T]) int64 {
 		return int64(len(part.ID)+len(part.Fingerprint)+len(part.Group)) + size(part.Value)
 	}); err == nil {
 		disk.Put(slot, version, data)

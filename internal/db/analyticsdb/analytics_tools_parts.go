@@ -58,21 +58,20 @@ func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f d
 		return ToolsAnalyticsResponse{}, err
 	}
 	sessions, missing, err := toolsToRead(ctx, tx, all, f, parts)
-	_ = tx.Rollback()
 	if err != nil {
+		_ = tx.Rollback()
 		return ToolsAnalyticsResponse{}, err
 	}
 	if toolsPartsAfterSessionsObserver != nil {
 		toolsPartsAfterSessionsObserver()
 	}
-	if len(missing) > 0 {
-		dirty := slices.DeleteFunc(missing, func(id string) bool { return sessions[id].fingerprint != "" })
-		if len(dirty) > 0 {
-			if err := store.stampToolsSessions(ctx, dirty); err != nil && !errors.Is(err, db.ErrCacheWriteBusy) {
-				log.Printf("stamping tool sessions: %v", err)
-			}
+	dirty := slices.DeleteFunc(slices.Clone(missing), func(id string) bool { return sessions[id].fingerprint != "" })
+	if len(dirty) > 0 {
+		_ = tx.Rollback()
+		if err := store.stampToolsSessions(ctx, dirty); err != nil && !errors.Is(err, db.ErrCacheWriteBusy) {
+			log.Printf("stamping tool sessions: %v", err)
 		}
-		// Recheck saved counts in the same snapshot as every batch of calls.
+		// Stamping released the snapshot, so recheck versions and dates.
 		tx, err = store.BeginReadTx(ctx)
 		if err != nil {
 			return ToolsAnalyticsResponse{}, err
@@ -82,25 +81,25 @@ func (store *Analytics) toolsFromParts(ctx context.Context, identity string, f d
 			_ = tx.Rollback()
 			return ToolsAnalyticsResponse{}, err
 		}
-		slices.Sort(missing)
-		if toolsPartsReadObserver != nil {
-			toolsPartsReadObserver(missing)
-		}
-		calls, err := toolRowsFor(ctx, tx, all, sessions, missing)
-		_ = tx.Rollback()
-		if err != nil {
-			return ToolsAnalyticsResponse{}, err
-		}
-		for _, id := range missing {
-			parts[id] = kept.Part[[]ToolAnalyticsRow]{ID: id, Fingerprint: sessions[id].fingerprint}
-		}
-		for _, row := range calls {
-			id := row.SessionID
-			row.SessionID, row.Agent, row.Project, row.Ordinal = "", "", "", nil
-			part := parts[id]
-			part.Value = append(part.Value, row)
-			parts[id] = part
-		}
+	}
+	slices.Sort(missing)
+	if len(missing) > 0 && toolsPartsReadObserver != nil {
+		toolsPartsReadObserver(missing)
+	}
+	calls, err := toolRowsFor(ctx, tx, all, f, sessions, missing)
+	_ = tx.Rollback()
+	if err != nil {
+		return ToolsAnalyticsResponse{}, err
+	}
+	for _, id := range missing {
+		parts[id] = kept.Part[[]ToolAnalyticsRow]{ID: id, Fingerprint: sessions[id].fingerprint}
+	}
+	for _, row := range calls {
+		id := row.SessionID
+		row.SessionID, row.Agent, row.Project, row.Ordinal = "", "", "", nil
+		part := parts[id]
+		part.Value = append(part.Value, row)
+		parts[id] = part
 	}
 	var removed []string
 	for id, part := range parts {

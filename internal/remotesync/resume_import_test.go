@@ -3,6 +3,7 @@ package remotesync
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -239,8 +240,30 @@ func TestHTTPResumeCodexIndexAppend(t *testing.T) {
 	interruptImport(t, hs, 100)
 	add(100)
 	require.NoError(t, os.WriteFile(index, []byte(titles.String()), 0o600))
+	remote.deltaStatus = http.StatusInternalServerError
+	_, err = hs.Run(t.Context())
+	require.Error(t, err)
+	remote.deltaStatus = 0
 	stats, err := hs.Run(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, 100, stats.Skipped)
 	assert.Equal(t, 1, stats.SessionsSynced)
+}
+
+func TestHTTPResumeAfterDeletion(t *testing.T) {
+	t.Parallel()
+	remote := newMirrorTestRemote(t)
+	var path string
+	for i := range 100 {
+		path = remote.writeSession(t, fmt.Sprintf("chat-%d.jsonl", i), time.Now(), "hello")
+	}
+	_, hs := newMirrorSync(t, remote, t.TempDir())
+	hs.Full = true
+	interruptImport(t, hs, 100)
+	require.NoError(t, os.Remove(path))
+	hs.Full = false
+	stats, err := hs.Run(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 99, stats.Skipped)
+	assert.Zero(t, stats.SessionsSynced)
 }

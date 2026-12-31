@@ -1346,12 +1346,9 @@ func (hs RemoteSync) prepareMirror(
 	// Deletions precede extraction so remote file/directory type changes cannot
 	// wedge the mirror. File-scoped content is absent from the manifest and is
 	// re-populated by its separate full archive below.
+	var downloadErr error
 	if large {
-		if err := hs.applyLargeMirrorChange(
-			ctx, targets.dirScoped, delta, mirrorRoot,
-		); err != nil {
-			return nil, err
-		}
+		downloadErr = hs.applyLargeMirrorChange(ctx, targets.dirScoped, delta, mirrorRoot)
 	} else {
 		if err := ApplyMirrorDeletions(mirrorRoot, deletions); err != nil {
 			return nil, err
@@ -1361,29 +1358,26 @@ func (hs RemoteSync) prepareMirror(
 		}
 		if len(fetch) > 0 {
 			full := len(fetch) == delta.Total
-			err := hs.downloadIntoMirror(
-				ctx, targets.dirScoped, fetch, full, mirrorRoot,
-			)
-			if err != nil && !full && isRemoteRefusal(err) {
-				err = hs.downloadIntoMirror(
-					ctx, targets.dirScoped, fetch, true, mirrorRoot,
-				)
-			}
-			if err != nil {
-				return nil, err
+			downloadErr = hs.downloadIntoMirror(ctx, targets.dirScoped, fetch, full, mirrorRoot)
+			if downloadErr != nil && !full && isRemoteRefusal(downloadErr) {
+				downloadErr = hs.downloadIntoMirror(ctx, targets.dirScoped, fetch, true, mirrorRoot)
 			}
 		}
 	}
-	if refreshFileScoped {
-		if err := hs.downloadIntoMirror(
-			ctx, targets.fileScoped, nil, true, mirrorRoot,
-		); err != nil {
-			return nil, err
-		}
+	if downloadErr == nil && refreshFileScoped {
+		downloadErr = hs.downloadIntoMirror(ctx, targets.fileScoped, nil, true, mirrorRoot)
 	}
 	journal, titleStats, err := indexes.merge(journal, true)
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(downloadErr, err)
+	}
+	if downloadErr != nil {
+		// Even a failed download can replace some indexes. Retain only
+		// the title changes that reached the mirror.
+		if len(indexes) > 0 {
+			downloadErr = errors.Join(downloadErr, prepared.replaceJournal(journalPath, journal))
+		}
+		return nil, downloadErr
 	}
 	if journal.FullImport {
 		hs.reportProgressDetail(fmt.Sprintf(

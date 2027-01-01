@@ -55,7 +55,7 @@ func TestClaudePRLinksDeduplicateWithoutCappingDistinctLinks(t *testing.T) {
 	}
 }
 
-func TestClaudeIncrementalEscalatesOnlyForPRLinkChanges(t *testing.T) {
+func TestClaudeIncrementalCollectsNewPRLinksWithoutFullParse(t *testing.T) {
 	stored := map[string]struct{}{
 		"https://github.com/owner/repo/pull/123": {},
 	}
@@ -67,22 +67,23 @@ func TestClaudeIncrementalEscalatesOnlyForPRLinkChanges(t *testing.T) {
 		return line + "}"
 	}
 	tests := []struct {
-		name       string
-		stored     map[string]struct{}
-		appended   string
-		wantStatus parser.IncrementalStatus
+		name      string
+		stored    map[string]struct{}
+		appended  string
+		wantLinks []string
 	}{
 		{
-			name: "repeated link stays incremental", stored: stored,
-			appended: record(123, "2026-10-05T03:40:00Z"), wantStatus: parser.IncrementalApplied,
+			name: "repeated link stays incremental with no new links", stored: stored,
+			appended: record(123, "2026-10-05T03:40:00Z"),
 		},
 		{
-			name: "new link needs full parse", stored: stored,
-			appended: record(124, "2026-10-05T03:41:00Z"), wantStatus: parser.IncrementalNeedsFullParse,
+			name: "new link stays incremental and returns the link", stored: stored,
+			appended:  record(124, "2026-10-05T03:41:00Z"),
+			wantLinks: []string{"https://github.com/owner/repo/pull/124"},
 		},
 		{
-			name: "untimed repeat stays incremental", stored: stored,
-			appended: record(123, ""), wantStatus: parser.IncrementalApplied,
+			name: "untimed repeat stays incremental with no new links", stored: stored,
+			appended: record(123, ""),
 		},
 	}
 	for _, tt := range tests {
@@ -112,11 +113,13 @@ func TestClaudeIncrementalEscalatesOnlyForPRLinkChanges(t *testing.T) {
 				StoredPRLinks: tt.stored,
 			})
 			require.NoError(t, err)
-			assert.Equal(t, tt.wantStatus, status)
-			if tt.wantStatus == parser.IncrementalNeedsFullParse {
-				assert.True(t, outcome.ForceReplace)
-				assert.Equal(t, "new PR link", outcome.FullParseReason)
+			assert.Equal(t, parser.IncrementalApplied, status)
+			assert.False(t, outcome.ForceReplace)
+			var gotURLs []string
+			for _, l := range outcome.PRLinks {
+				gotURLs = append(gotURLs, l.URL)
 			}
+			assert.Equal(t, tt.wantLinks, gotURLs)
 		})
 	}
 }

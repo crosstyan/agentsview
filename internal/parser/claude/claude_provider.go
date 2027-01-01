@@ -408,7 +408,7 @@ func (p *claudeProvider) ParseIncremental(
 		return parser.IncrementalOutcome{ForceReplace: true, FullParseReason: "sibling subagent transcript"},
 			parser.IncrementalNeedsFullParse, nil
 	}
-	newMsgs, links, endedAt, consumed, sessionTotal, err := claudeParseSessionFrom(
+	parsed, err := claudeParseIncrementalFrom(
 		ctx,
 		path,
 		req.Offset,
@@ -426,19 +426,29 @@ func (p *claudeProvider) ParseIncremental(
 		}
 		return parser.IncrementalOutcome{}, parser.IncrementalNeedsFullParse, err
 	}
+	newMsgs := parsed.msgs
+	lateHookMsgs := parsed.lateHookMsgs
+	links := parsed.links
+	prLinks := parsed.prLinks
+	webSearchCounts := parsed.webSearchCounts
+	endedAt := parsed.endedAt
+	consumed := parsed.consumed
+	sessionTotal := parsed.sessionTotal
 	// The full parser gives the total to the file's own session. A fork can be
 	// the only one here, as when its main session is in Trash.
 	if !strings.HasSuffix(req.SessionID, strings.TrimSuffix(filepath.Base(path), ".jsonl")) {
 		sessionTotal = nil
 	}
-	if len(newMsgs) == 0 {
+	if len(newMsgs) == 0 && len(lateHookMsgs) == 0 {
 		if consumed > 0 {
 			outcome := parser.IncrementalOutcome{
-				SessionID:     req.SessionID,
-				SubagentLinks: links,
-				EndedAt:       endedAt,
-				ConsumedBytes: consumed,
-				SessionTotal:  sessionTotal,
+				SessionID:       req.SessionID,
+				PRLinks:         prLinks,
+				WebSearchCounts: webSearchCounts,
+				SubagentLinks:   links,
+				EndedAt:         endedAt,
+				ConsumedBytes:   consumed,
+				SessionTotal:    sessionTotal,
 			}
 			if req.Offset+consumed < req.Fingerprint.Size {
 				// A half-written record follows; the stored status can't be kept.
@@ -452,6 +462,10 @@ func (p *claudeProvider) ParseIncremental(
 		return parser.IncrementalOutcome{ForceReplace: true, FullParseReason: "first real prompt"}, parser.IncrementalNeedsFullParse, nil
 	}
 	outcome := claudeAppendOutcome(newMsgs)
+	outcome.LateHookMessages = lateHookMsgs
+	outcome.MessageCount = len(newMsgs) + len(lateHookMsgs)
+	outcome.PRLinks = prLinks
+	outcome.WebSearchCounts = webSearchCounts
 	outcome.SessionID, outcome.SubagentLinks = req.SessionID, links
 	outcome.EndedAt, outcome.ConsumedBytes = endedAt, consumed
 	outcome.SessionTotal = sessionTotal

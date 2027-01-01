@@ -1,0 +1,80 @@
+name: Go cache probe
+# Temporary: measures what the saved Go test caches hold. Never merged.
+on:
+  push:
+    branches: [probe/go-test-cache]
+permissions:
+  contents: read
+env:
+  GOPROXY: "https://proxy.golang.org|direct"
+  GOFLAGS: -trimpath
+  CGO_ENABLED: "1"
+jobs:
+  probe:
+    name: ${{ matrix.group }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-latest, group: test-Linux-X64, race: "" }
+          - { os: ubuntu-latest, group: race-linux, race: "-race" }
+          - { os: windows-latest, group: test-Windows-X64, race: "" }
+          - { os: macos-latest, group: test-macOS-ARM64, race: "" }
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: $/.github/actions/windows-go-paths
+      - uses: actions/setup-go@v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Test the module cache trim
+        run: bash scripts/trim-modules_test.sh
+      - name: Restore Go caches
+        uses: $/.github/actions/go-cache-restore
+        with:
+          group: ${{ matrix.group }}
+      - uses: kenn-io/kit/.github/actions/kit-retry@v0.82.0
+      - name: Sizes on disk
+        run: |
+          gc="$(go env GOCACHE)"; gm="$(go env GOMODCACHE)"
+          if [ "$RUNNER_OS" = Windows ]; then gc="$(cygpath -u "$gc")"; gm="$(cygpath -u "$gm")"; fi
+          echo "GC=$gc" >> "$GITHUB_ENV"; echo "GM=$gm" >> "$GITHUB_ENV"
+          du -sk "$gc" "$gm" "$gm/cache/download" | awk '{printf "%.0f MB %s\n", $1/1000, $2}'
+          find "$gm/cache/download" -name '*.zip' -print0 | xargs -0 du -k | awk '{s+=$1;n++} END {printf "%d zips %.0f MB\n", n, s/1000}'
+          find "$gm" -path "$gm/cache" -prune -o -type d -name '*@*' -prune -print | wc -l
+      - name: What the build cache holds
+        continue-on-error: true
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            DOWNLOAD_RETRY="kit-retry 3 5" make sqlite-vec-header > /dev/null
+            export CGO_CFLAGS="-O2 -g -I$GITHUB_WORKSPACE/.sqlite-include -DSQLITE_NO_SYNC"
+          fi
+          kit-retry 3 5 go run ./internal/pricing/cmd/litellm-snapshot -restore > /dev/null
+          : > exports.txt
+          if [ "$RUNNER_OS" = Linux ]; then
+            go list -e -export -deps -test -tags fts5 ${{ matrix.race }} -f '{{if .Export}}{{.ImportPath}}{{"\t"}}{{.Export}}{{end}}' ./... > exports.txt
+          fi
+          wc -l exports.txt
+          "$(command -v python3 || command -v python)" .github/probe/classify.py "$(go env GOCACHE)" exports.txt
+      - name: Compressed sizes before the trim
+        if: runner.os != 'Windows'
+        run: |
+          size() { tar -cf - -C "$1" "${@:2}" . 2> /dev/null | zstd -T0 --long=30 -q | wc -c | awk '{printf "%.0f MB\n", $1/1e6}'; }
+          echo "build cache: $(size "$GC")"
+          echo "module cache: $(size "$GM")"
+      - name: Trim
+        run: |
+          time bash .github/actions/go-cache-save/trim-modules.sh
+          du -sk "$GM" | awk '{printf "module cache after the trim: %.0f MB\n", $1/1000}'
+          find "$GM" -path "$GM/cache" -prune -o -type d -name '*@*' -prune -print | wc -l
+          GOPROXY=off go list -deps -test -tags fts5 ./... | wc -l
+      - name: Compressed size after the trim
+        run: |
+          tar -cf - -C "$GM" . 2> /dev/null | zstd -T0 -q | wc -c | awk '{printf "module cache after the trim: %.0f MB compressed\n", $1/1e6}'

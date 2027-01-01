@@ -3,6 +3,11 @@
 # Docs: https://gh.io/actions-lockfile
 version: 'v0.0.3'
 workflows:
+    '.github/workflows/cache-probe.yml':
+        - 'actions/cache@v6.1.0'
+        - 'actions/checkout@v7.0.1'
+        - 'actions/setup-go@v7.0.0'
+        - 'kenn-io/kit@v0.82.0'
     '.github/workflows/ci-macos-main.yml':
         - 'actions/cache@v6.1.0'
         - 'actions/checkout@v7.0.1'

@@ -11,7 +11,7 @@ type writeTurnKey struct{}
 type writeTurn struct {
 	acquire func(context.Context) (func(), error)
 	pass    context.Context
-	// grace is how long a canceled pass may still wait for its turn.
+	// Limit cleanup on shutdown, but let a timed-out import save its progress.
 	grace   time.Duration
 	release func()
 	err     error
@@ -22,24 +22,23 @@ func WithWriteTurn(ctx context.Context, acquire func(context.Context) (func(), e
 	return context.WithValue(ctx, writeTurnKey{}, &writeTurn{acquire: acquire, pass: ctx, grace: 5 * time.Second})
 }
 
-func (t *writeTurn) hold(ctx context.Context) error {
+func (t *writeTurn) hold(ctx context.Context) (err error) {
 	if t == nil {
 		return nil
 	}
-	if t.err != nil {
+	if t.err != nil || t.release != nil {
 		return t.err
 	}
-	if t.release != nil {
-		return nil
-	}
 	lockCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(t.pass, func() { time.AfterFunc(t.grace, cancel) })
-	release, err := t.acquire(lockCtx)
+	stop := context.AfterFunc(t.pass, func() {
+		if t.pass.Err() == context.Canceled {
+			time.AfterFunc(t.grace, cancel)
+		}
+	})
+	t.release, err = t.acquire(lockCtx)
 	stop()
 	cancel()
-	if err == nil {
-		t.release = release
-	} else if ctx.Err() == nil || !errors.Is(err, ctx.Err()) {
+	if err != nil && !errors.Is(err, ctx.Err()) {
 		t.err = err
 	}
 	return err

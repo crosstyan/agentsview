@@ -40,6 +40,26 @@ func TestWriteTurnBoundsDetachedCleanupAfterCancellation(t *testing.T) {
 	})
 }
 
+func TestWriteTurnSavesProgressAfterDeadline(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		pass, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		ctx := WithWriteTurn(pass, func(ctx context.Context) (func(), error) {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(10 * time.Second):
+				return func() {}, nil
+			}
+		})
+		<-pass.Done()
+		release, err := HoldWriteTurn(context.WithoutCancel(ctx))
+		require.NoError(t, err)
+		release()
+	})
+}
+
 func TestWriteTurnCanceledAcquisitionAllowsCleanup(t *testing.T) {
 	t.Parallel()
 	pass, cancel := context.WithCancel(t.Context())

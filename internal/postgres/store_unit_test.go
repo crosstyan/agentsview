@@ -327,6 +327,30 @@ func (c *emptyTrashProbeConn) QueryContext(
 			values:  [][]driver.Value{{true}},
 		}, nil
 	}
+	if strings.Contains(normalized, "has_table_privilege(to_regclass('friction_digests')") {
+		return &emptyTrashProbeRows{
+			columns: []string{"has_tables", "can_purge"},
+			values:  [][]driver.Value{{false, false}},
+		}, nil
+	}
+	if strings.Contains(normalized, "delete from sessions") &&
+		strings.Contains(normalized, "id = any($1)") &&
+		strings.Contains(normalized, "returning id") {
+		c.state.mu.Lock()
+		defer c.state.mu.Unlock()
+		values := [][]driver.Value{}
+		for _, id := range namedValueStrings(args) {
+			if _, exists := c.state.sessions[id]; exists {
+				delete(c.state.sessions, id)
+				c.state.deleted[id] = true
+				values = append(values, []driver.Value{id})
+			}
+		}
+		return &emptyTrashProbeRows{
+			columns: []string{"id"},
+			values:  values,
+		}, nil
+	}
 	if !strings.Contains(normalized, "left join session_aliases") ||
 		!strings.Contains(normalized, "for update of s") {
 		return nil, errors.New("unexpected empty-trash query")

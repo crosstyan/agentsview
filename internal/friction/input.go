@@ -140,6 +140,15 @@ func BuildSessionInput(subjectID string, dims Dims, isSubAgent bool, msgs []RawM
 		if c.EventStatus == "completed" && isCodexPatchOutput(dims.Agent, c.ToolName, c.LastEventSource) {
 			failed = CodexPatchFailed(c.LastEventContent)
 		}
+		if failed && isToolRefusal(c.EventStatus, text) {
+			in.Interruptions = append(in.Interruptions, Message{
+				Ordinal:   c.MessageOrdinal,
+				Role:      "tool",
+				CallIndex: c.CallIndex,
+				Timestamp: callTime(c),
+			})
+			failed = false
+		}
 		in.Messages = append(in.Messages, Message{
 			Ordinal: c.MessageOrdinal, Role: "tool", Text: text,
 			Failed:   failed,

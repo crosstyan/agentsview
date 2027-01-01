@@ -368,3 +368,51 @@ func TestGenerateFrictionReviewInsight_Validation(t *testing.T) {
 	}
 	assert.Equal(t, int32(0), calls.Load(), "rejected requests never reach the model")
 }
+
+func TestGenerateFrictionReviewInsight_ExcludesTrashedSessions(t *testing.T) {
+	t.Parallel()
+	var calls atomic.Int32
+	var prompt string
+	const noP0Envelope = `{
+		"schema_version":"llm_insight.v1",
+		"kind":"friction_review",
+		"summary":"Summary after filtering.",
+		"confidence":"medium",
+		"recommendations":[{
+			"title":"Reduce shell retries",
+			"rationale":"Surviving sessions still hit the recurring error.",
+			"actions":["Pin the toolchain"],
+			"evidence_refs":["friction:summary"],
+			"impact":"medium",
+			"effort":"low"
+		}],
+		"risks":[],
+		"evidence_refs":["friction:summary"]
+	}`
+	te := setupWithServerOpts(t, []server.Option{
+		server.WithGenerateFunc(func(_ context.Context, _ string, p string) (insight.Result, error) {
+			calls.Add(1)
+			prompt = p
+			return insight.Result{Agent: "claude", Model: "test-model", Content: noP0Envelope}, nil
+		}),
+	})
+	seedFrictionReviewDigest(t, te)
+
+	// Generate before trashing to populate cache.
+	w1 := te.post(t, "/api/v1/insights/generate", frictionReviewRequest)
+	assertStatus(t, w1, http.StatusOK)
+	_, _ = doneInsight(t, w1.Body.String())
+	assert.Contains(t, prompt, frictionWkTitle)
+	assert.Equal(t, int32(1), calls.Load())
+
+	// Trash fr-1 (which owns the workaround and frustration signals).
+	require.NoError(t, te.db.SoftDeleteSession(t.Context(), "fr-1"))
+	prompt = ""
+	w2 := te.post(t, "/api/v1/insights/generate", frictionReviewRequest)
+	assertStatus(t, w2, http.StatusOK)
+	_, _ = doneInsight(t, w2.Body.String())
+	assert.Equal(t, int32(2), calls.Load(), "trashing a session must invalidate the prompt cache key")
+	assert.NotContains(t, prompt, frictionWkTitle, "trashed workaround title must not reach the model")
+	assert.NotContains(t, prompt, frictionFrustTitle, "trashed frustration title must not reach the model")
+	assert.Contains(t, prompt, frictionPatTitle, "surviving session signals remain in the prompt")
+}

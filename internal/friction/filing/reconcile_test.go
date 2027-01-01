@@ -475,3 +475,20 @@ func TestReconcileCapsNewFilingsPerPassMostFrequentFirst(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, filing.ReconcileReport{Created: 1}, rep, "the next pass takes the next one")
 }
+
+func TestReconcilePauseAfterCreateStillCountsTowardMaxNew(t *testing.T) {
+	first := toolError("failure alpha", "claude:s1")
+	first2 := toolError("failure alpha", "claude:s2")
+	second := toolError("failure beta", "claude:s3")
+	s := katatest.New(t)
+	f, d := newFiler(t, s, katatest.DefaultProjectName, first, first2, second)
+	f.Kata = unlinkDuringCreate{Kata: f.Kata, store: d, fingerprint: first.Fingerprint()}
+
+	rep, err := f.Reconcile(t.Context(), filing.Policy{
+		Kinds: []friction.Kind{friction.KindError}, Since: digestDate, MaxNew: 1,
+	})
+	require.NoError(t, err)
+	assert.Zero(t, rep.Created)
+	assert.Len(t, s.RequestsMatching(http.MethodPost, "/issues"), 1,
+		"pausing after Kata issue creation must still consume the MaxNew=1 budget")
+}

@@ -34,6 +34,31 @@ func TestDetectErrors(t *testing.T) {
 		{"bash stderr kept", failedTool("bash", "deploy-tool: status check failed"), "deploy-tool: status check failed", "bash", true},
 		{"bare timeout from other tool kept", failedTool("python_check", timeout30), timeout30, "python_check", true},
 		{"noise match is case-sensitive on tool", failedTool("Bash", ""), "", "Bash", true},
+		{
+			"claude tool refusal with user reason skipped",
+			failedTool("Bash", "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). To tell you how to proceed, the user said:\nleave that alone, private note"),
+			"", "", false,
+		},
+		{
+			"claude tool refusal without reason skipped",
+			failedTool("Bash", "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed."),
+			"", "", false,
+		},
+		{
+			"claude plan refusal skipped",
+			failedTool("ExitPlanMode", "The user doesn't want to proceed with this tool use. The tool use was rejected. To tell you how to proceed, the user said:\nuse a different approach"),
+			"", "", false,
+		},
+		{
+			"claude action refusal skipped",
+			failedTool("Edit", "The user doesn't want to take this action right now. STOP what you are doing and wait for the user to tell you how to proceed."),
+			"", "", false,
+		},
+		{
+			"claude tool interruption skipped",
+			failedTool("Bash", "[Request interrupted by user for tool use]"),
+			"", "", false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

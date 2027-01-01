@@ -972,6 +972,9 @@ func purgeExcludedSessionsTx(ctx context.Context, tx *sql.Tx, permanentDelete bo
 	if err != nil {
 		return 0, fmt.Errorf("purging excluded sessions: %w", err)
 	}
+	if err := purgeDeletedSessionsFromFrictionTx(ctx, tx, ids); err != nil {
+		return 0, err
+	}
 	if _, err := applySessionExternalParentsFor(ctx, tx, append(ids, children...)); err != nil {
 		return 0, err
 	}
@@ -1027,6 +1030,9 @@ func (db *DB) DeleteParserExcludedSessions(ctx context.Context, ids []string) (i
 		}
 		n, _ := res.RowsAffected()
 		deleted += n
+	}
+	if err := purgeDeletedSessionsFromFrictionTx(ctx, tx, ids); err != nil {
+		return 0, err
 	}
 	if err := tx.Commit(); err != nil {
 		return 0, fmt.Errorf("commit parser-excluded delete: %w", err)
@@ -3857,6 +3863,9 @@ func deleteSessionsTx(ctx context.Context, tx *sql.Tx, where string, args ...any
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
+		return 0, err
+	}
+	if err := purgeDeletedSessionsFromFrictionTx(ctx, tx, ids); err != nil {
 		return 0, err
 	}
 	if threadScope {

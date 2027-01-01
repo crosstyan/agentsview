@@ -9,6 +9,7 @@ import (
 	"go.kenn.io/agentsview/internal/db"
 	"go.kenn.io/agentsview/internal/db/coretest"
 	"go.kenn.io/agentsview/internal/db/listingdb"
+	"go.kenn.io/agentsview/internal/friction"
 )
 
 func seedFrictionListFixture(t *testing.T, d *Friction) {
@@ -225,4 +226,98 @@ func TestFrictionListHelpers(t *testing.T) {
 	}
 	assert.Empty(t, EncodeFrictionCursor(0))
 	assert.Equal(t, "40", EncodeFrictionCursor(40))
+}
+
+func TestLiveSessionIDs(t *testing.T) {
+	t.Parallel()
+	d := testDB(t)
+	seedFrictionListFixture(t, d)
+
+	live, err := d.LiveSessionIDs(t.Context(), []string{"claude:s1", "claude:gone", "claude:missing"})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]bool{"claude:s1": true}, live)
+
+	require.NoError(t, d.SoftDeleteSession(t.Context(), "claude:s1"))
+	live, err = d.LiveSessionIDs(t.Context(), []string{"claude:s1"})
+	require.NoError(t, err)
+	assert.Empty(t, live)
+}
+
+func TestListFrictionPatternsUsesFrozenSnapshotsNotMutableFindings(t *testing.T) {
+	t.Parallel()
+	d := testDB(t)
+	ctx := t.Context()
+
+	t1 := time.Date(2026, 9, 14, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 9, 14, 10, 0, 0, 100_000_000, time.UTC)
+	sig1 := friction.Signal{
+		Kind: friction.KindError, SubjectID: "claude:live", SubjectKind: friction.SubjectSession,
+		Detector: friction.DetectorError, ToolName: "Bash", Text: "frozen error",
+		Ordinal: new(1), OccurredAt: t1,
+	}
+	sig2 := sig1
+	sig2.SubjectID = "claude:later"
+	sig2.Ordinal = new(2)
+	sig2.OccurredAt = t2
+	sig3 := sig1
+	sig3.SubjectID = "claude:trashed"
+	sig3.Ordinal = new(3)
+	sig3.OccurredAt = t2.Add(time.Minute)
+	fp := sig1.Fingerprint()
+
+	for _, id := range []string{"claude:live", "claude:later", "claude:trashed"} {
+		require.NoError(t, d.UpsertSession(ctx, db.Session{ID: id, Project: "demo", Machine: "local", Agent: "claude"}))
+	}
+	snapJSON, err := friction.EncodeStoredSnapshot(friction.StoredSnapshot{
+		Date: "2026-09-14", Signals: []friction.Signal{sig1, sig2, sig3}, SessionsScanned: 3,
+		Timezone: "UTC", RulesVersion: friction.RulesVersion,
+	})
+	require.NoError(t, err)
+	require.NoError(t, d.SaveFrictionDigest(ctx,
+		FrictionDigest{
+			Date: "2026-09-14", Timezone: "UTC", RulesVersion: friction.RulesVersion,
+			BuiltAt: t2, Revision: 1, SessionsScanned: 3, SnapshotJSON: snapJSON,
+			SummaryJSON: []byte("{}"), Markdown: []byte("# md"), MarkdownSHA256: "sha", RunID: "r1",
+		},
+		[]FrictionDigestSubject{
+			{SubjectID: "claude:live", Date: "2026-09-14", SubjectKind: "session"},
+			{SubjectID: "claude:later", Date: "2026-09-14", SubjectKind: "session"},
+			{SubjectID: "claude:trashed", Date: "2026-09-14", SubjectKind: "session"},
+		},
+		[]FrictionPatternUpdate{{
+			Fingerprint: fp, Kind: string(sig1.Kind), Title: sig1.Title(),
+			Date: "2026-09-14", SubjectID: "claude:trashed", Ordinal: sig3.Ordinal, Occurrences: 3,
+		}},
+	))
+
+	// Add an undigested extra finding to claude:live (resumed session), clear
+	// claude:later's findings (simulating scan-budget skip), and trash claude:trashed.
+	require.NoError(t, d.UpdateSessionSignals(ctx, "claude:live", db.SessionSignalUpdate{
+		Friction: &db.SessionFrictionUpdate{
+			Findings: []db.FrictionFinding{
+				{SessionID: "claude:live", Kind: "error", Detector: friction.DetectorError, Title: sig1.Title(), Fingerprint: fp, Seq: 0, RulesVersion: friction.RulesVersion},
+				{SessionID: "claude:live", Kind: "error", Detector: friction.DetectorError, Title: sig1.Title(), Fingerprint: fp, Seq: 1, RulesVersion: friction.RulesVersion},
+			},
+			RulesVersion: friction.RulesVersion, Hash: "h1",
+		},
+	}))
+	require.NoError(t, d.SoftDeleteSession(ctx, "claude:trashed"))
+
+	rows, _, err := d.ListFrictionPatterns(ctx, FrictionPatternFilter{})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, 2, rows[0].SessionCount, "recomputation uses frozen snapshots, not cleared/extra findings")
+	assert.Equal(t, 2, rows[0].OccurrenceCount, "undigested finding on resumed session is not counted")
+	assert.Equal(t, "claude:later", rows[0].LastSubjectID, "fractional-ms timestamp beats exact-second")
+	assert.Equal(t, new(2), rows[0].LastOrdinal)
+
+	// Permanently deleting claude:trashed preserves claude:later even though
+	// claude:later has no friction_findings rows.
+	require.NoError(t, d.DeleteSession(ctx, "claude:trashed"))
+	require.NoError(t, d.DeleteSession(ctx, "claude:live"))
+	rows, _, err = d.ListFrictionPatterns(ctx, FrictionPatternFilter{})
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	assert.Equal(t, 1, rows[0].SessionCount)
+	assert.Equal(t, "claude:later", rows[0].LastSubjectID)
 }

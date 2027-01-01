@@ -2,6 +2,7 @@ package review
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -124,22 +125,30 @@ func signalFromFinding(f db.FrictionFinding, s frictiondb.FrictionSubject) frict
 		Detector: f.Detector, Text: f.Text, ToolName: f.ToolName, Label: f.Label,
 		Evidence: f.Evidence, Ordinal: f.MessageOrdinal, CallIndex: f.CallIndex, Seq: f.Seq,
 	}
+	if rv := cmp.Or(f.RulesVersion, s.RulesVersion); rv != "" && !friction.RulesExcludeToolRefusals(rv) {
+		sig.RulesVersion = rv
+	}
 	if f.OccurredAt != nil {
 		sig.OccurredAt = *f.OccurredAt
 	}
 	return sig
 }
 
+type countedKey struct {
+	Fingerprint string
+	SubjectID   string
+}
+
 // Already counted pairs refresh the example without adding occurrences.
-func patternUpdates(date string, sigs []friction.Signal, counted map[patternSubject]bool) []frictiondb.FrictionPatternUpdate {
-	idx := map[patternSubject]int{}
+func patternUpdates(date string, sigs []friction.Signal, counted map[countedKey]int) []frictiondb.FrictionPatternUpdate {
+	idx := map[countedKey]int{}
 	latest := map[string]friction.Signal{}
 	out := []frictiondb.FrictionPatternUpdate{}
 	for _, s := range sigs {
 		if s.SubjectKind == friction.SubjectDiagnostic {
 			continue
 		}
-		k := patternSubject{s.Fingerprint(), s.SubjectID}
+		k := countedKey{Fingerprint: s.Fingerprint(), SubjectID: s.SubjectID}
 		if best := latest[k.Fingerprint]; !s.OccurredAt.Before(best.OccurredAt) {
 			latest[k.Fingerprint] = s
 		}
@@ -151,12 +160,14 @@ func patternUpdates(date string, sigs []friction.Signal, counted map[patternSubj
 				Fingerprint: k.Fingerprint, Kind: string(s.Kind), Title: s.Title(), Date: date,
 			})
 		}
-		if !counted[k] {
+		if counted[k] == 0 {
 			out[i].Occurrences++
 		}
 	}
-	for k := range idx {
-		counted[k] = true
+	for k, i := range idx {
+		if counted[k] == 0 {
+			counted[k] = max(1, out[i].Occurrences)
+		}
 	}
 	for i, u := range out {
 		best := latest[u.Fingerprint]
@@ -165,25 +176,45 @@ func patternUpdates(date string, sigs []friction.Signal, counted map[patternSubj
 	return out
 }
 
-// countedPairs returns the pairs earlier builds of the date counted. Older
-// snapshots lack that list and their signals were not all counted, so a pair
-// counts only if the pattern's date range covers the snapshot date.
-func (r *Runner) countedPairs(ctx context.Context, prior *Snapshot) (map[patternSubject]bool, error) {
-	counted := map[patternSubject]bool{}
+// countedPairs returns the pairs earlier builds of the date counted, mapped to
+// their credited occurrence counts. Older snapshots lack that list and their
+// signals were not all counted, so a pair counts only if the pattern's date
+// range covers the snapshot date.
+func (r *Runner) countedPairs(ctx context.Context, prior *Snapshot) (map[countedKey]int, error) {
+	counted := map[countedKey]int{}
 	if prior == nil {
 		return counted, nil
 	}
-	pairs := slices.Clone(prior.counted)
-	for _, s := range prior.Signals {
-		pairs = append(pairs, patternSubject{s.Fingerprint(), s.SubjectID})
+	priorCounts := map[countedKey]int{}
+	for _, ps := range prior.Counted {
+		k := countedKey{Fingerprint: ps.Fingerprint, SubjectID: ps.SubjectID}
+		priorCounts[k] = max(priorCounts[k], max(1, ps.Occurrences))
 	}
-	fingerprints := make([]string, len(pairs))
-	for i, pair := range pairs {
-		fingerprints[i] = pair.Fingerprint
+	sigCounts := map[countedKey]int{}
+	for _, s := range prior.Signals {
+		k := countedKey{Fingerprint: s.Fingerprint(), SubjectID: s.SubjectID}
+		sigCounts[k]++
+	}
+	for k, n := range sigCounts {
+		if _, ok := priorCounts[k]; !ok {
+			priorCounts[k] = n
+		}
+	}
+	fingerprints := make([]string, 0, len(priorCounts))
+	for k := range priorCounts {
+		fingerprints = append(fingerprints, k.Fingerprint)
 	}
 	recorded := map[string]bool{}
 	for chunk := range slices.Chunk(fingerprints, frictiondb.MaxFrictionFingerprints) {
-		rows, _, err := r.Store.ListFrictionPatterns(ctx, frictiondb.FrictionPatternFilter{Fingerprints: chunk, Limit: len(chunk)})
+		// Rebuild accounting must inspect raw stored recurrence rows, including
+		// patterns whose sessions are currently in Trash, so rebuilding a day
+		// preserves prior Counted pairs instead of losing track of trashed
+		// sessions already counted into friction_patterns.
+		rows, _, err := r.Store.ListFrictionPatterns(ctx, frictiondb.FrictionPatternFilter{
+			Fingerprints:   chunk,
+			Limit:          len(chunk),
+			IncludeNonLive: true,
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -191,9 +222,9 @@ func (r *Runner) countedPairs(ctx context.Context, prior *Snapshot) (map[pattern
 			recorded[row.Fingerprint] = row.FirstSeenDate <= prior.Date && prior.Date <= row.LastSeenDate
 		}
 	}
-	for _, pair := range pairs {
-		if recorded[pair.Fingerprint] {
-			counted[pair] = true
+	for k, n := range priorCounts {
+		if recorded[k.Fingerprint] {
+			counted[k] = n
 		}
 	}
 	return counted, nil
@@ -308,6 +339,13 @@ func (r *Runner) buildDate(ctx context.Context, date string, opts BuildOptions) 
 		return Report{}, err
 	}
 	if existing != nil && !opts.Rebuild && !opts.DryRun {
+		if fr, ok := r.Store.(frictiondb.FrictionReader); ok {
+			snap, _, _, _, err := frictiondb.LiveDigestView(ctx, fr, existing)
+			if err != nil {
+				return Report{}, err
+			}
+			return Report{Date: date, Snapshot: snap}, nil
+		}
 		snap, err := DecodeSnapshot(existing.SnapshotJSON)
 		if err != nil {
 			return Report{}, err
@@ -397,12 +435,20 @@ func (r *Runner) buildDate(ctx context.Context, date string, opts BuildOptions) 
 		return Report{}, err
 	}
 	updates := patternUpdates(date, signals, counted)
-	snap.counted = slices.SortedFunc(maps.Keys(counted), func(a, b patternSubject) int {
+	keys := slices.SortedFunc(maps.Keys(counted), func(a, b countedKey) int {
 		if a.Fingerprint != b.Fingerprint {
 			return strings.Compare(a.Fingerprint, b.Fingerprint)
 		}
 		return strings.Compare(a.SubjectID, b.SubjectID)
 	})
+	snap.Counted = make([]patternSubject, 0, len(keys))
+	for _, k := range keys {
+		snap.Counted = append(snap.Counted, patternSubject{
+			Fingerprint: k.Fingerprint,
+			SubjectID:   k.SubjectID,
+			Occurrences: counted[k],
+		})
+	}
 	snapJSON, err := EncodeSnapshot(snap)
 	if err != nil {
 		return Report{}, err

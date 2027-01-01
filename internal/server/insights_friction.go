@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"slices"
 
+	"go.kenn.io/agentsview/internal/db/frictiondb"
 	"go.kenn.io/agentsview/internal/friction"
-	"go.kenn.io/agentsview/internal/friction/review"
 	"go.kenn.io/agentsview/internal/insight"
 )
 
@@ -85,8 +85,15 @@ func (s *Server) buildFrictionReviewPayload(
 	if digest == nil {
 		return insight.CannedAggregatePayload{}, "", "", errFrictionDigestNotFound
 	}
+	// Filter trashed and deleted sessions before decoding summary/signals so
+	// removed session text never enters the prompt or cache key.
+	snap, summaryJSON, _, _, err := frictiondb.LiveDigestView(ctx, fr, digest)
+	if err != nil {
+		return insight.CannedAggregatePayload{}, "", "",
+			fmt.Errorf("filtering friction digest %s: %w", date, err)
+	}
 	var summary map[string]any
-	if err := json.Unmarshal(digest.SummaryJSON, &summary); err != nil {
+	if err := json.Unmarshal(summaryJSON, &summary); err != nil {
 		return insight.CannedAggregatePayload{}, "", "",
 			fmt.Errorf("decoding friction summary %s: %w", date, err)
 	}
@@ -97,16 +104,9 @@ func (s *Server) buildFrictionReviewPayload(
 	var p0 struct {
 		P0Alerts map[string][]string `json:"p0_alerts"`
 	}
-	if err := json.Unmarshal(digest.SummaryJSON, &p0); err != nil {
+	if err := json.Unmarshal(summaryJSON, &p0); err != nil {
 		return insight.CannedAggregatePayload{}, "", "",
 			fmt.Errorf("decoding friction p0 alerts %s: %w", date, err)
-	}
-	// Rank from the digest's frozen snapshot so the payload, and its cache
-	// key, describe that digest even after later sessions add findings.
-	snap, err := review.DecodeSnapshot(digest.SnapshotJSON)
-	if err != nil {
-		return insight.CannedAggregatePayload{}, "", "",
-			fmt.Errorf("decoding friction snapshot %s: %w", date, err)
 	}
 	occurrences := make([]insight.CannedFrictionOccurrence, 0, len(snap.Signals))
 	for _, sig := range snap.Signals {

@@ -14,7 +14,7 @@ import (
 
 // RulesVersion identifies the finding rule set. Bump it whenever the
 // persisted output can change for the same input.
-const RulesVersion = "friction-v11"
+const RulesVersion = "friction-v12"
 
 // SkippedRulesVersion marks a session over the review budget: current, so
 // backfill leaves it alone, but never reviewed.
@@ -25,6 +25,13 @@ const SkippedRulesVersion = RulesVersion + ":skipped"
 // friction-vN rules, so a build never overwrites findings it cannot read.
 func RulesVersionCurrent(version string) bool {
 	return rulesNumber(version) >= rulesNumber(RulesVersion)
+}
+
+// RulesExcludeToolRefusals reports whether a digest built under version
+// already reclassified user tool-call refusals as interruptions rather than
+// tool errors (introduced in friction-v12).
+func RulesExcludeToolRefusals(version string) bool {
+	return rulesNumber(version) >= 12
 }
 
 // rulesNumber returns N from friction-vN, with or without the :skipped tag,
@@ -104,19 +111,20 @@ type Dims struct{ Seat, Agent, Machine, Persona, Channel string }
 
 // Signal is one friction finding. It flattens jilog's five signal structs.
 type Signal struct {
-	Kind        Kind
-	SubjectID   string // session ID, or diagnostic identity
-	SubjectKind string // SubjectSession or SubjectDiagnostic
-	Dims        Dims
-	Detector    string
-	Text        string // correction context, error message, or pattern description
-	ToolName    string
-	Label       string // workaround pattern, deferral item, or pattern kind
-	Evidence    string
-	Ordinal     *int
-	CallIndex   *int
-	OccurredAt  time.Time
-	Seq         int
+	Kind         Kind
+	SubjectID    string // session ID, or diagnostic identity
+	SubjectKind  string // SubjectSession or SubjectDiagnostic
+	Dims         Dims
+	Detector     string
+	Text         string // correction context, error message, or pattern description
+	ToolName     string
+	Label        string // workaround pattern, deferral item, or pattern kind
+	Evidence     string
+	Ordinal      *int
+	CallIndex    *int
+	OccurredAt   time.Time
+	Seq          int
+	RulesVersion string // optional per-signal rules version when older than the digest's
 }
 
 // Message is one entry of the detector stream with content flattened to text.

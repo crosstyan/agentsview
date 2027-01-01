@@ -276,30 +276,80 @@ type RecomputedPattern struct {
 // RecomputePatternsFromSnapshots derives recurrence metadata for the requested
 // fingerprints strictly from frozen digest snapshots (keyed by digest date).
 // When fingerprints is non-nil, only listed fingerprints are computed. When
-// allowedSessions is non-nil, only non-diagnostic signals whose SubjectID is
-// present in allowedSessions are included. When includeCounted is true,
-// surviving Counted pairs (for example, a trashed session omitted from a
-// rebuild's Signals while still present in sessions) are also retained in
-// session and occurrence counts so restoring that session later does not
-// undercount it.
+// allowedSessions is non-nil, only non-diagnostic sessions present in
+// allowedSessions are included.
+//
+// Occurrence totals use saved per-session credits (PatternSubject.Occurrences)
+// when present so rebuilding a digest after adding matching signals to an
+// already-counted session cannot inflate totals, falling back to signal counts
+// for older snapshots without saved occurrence credits. Live sessions present
+// only in Counted (for example, restored from Trash before the day is rebuilt)
+// are retained in session and occurrence totals while preferring actual
+// Signals for the latest example subject and ordinal.
 func RecomputePatternsFromSnapshots(
 	snapshots map[string]StoredSnapshot,
 	fingerprints map[string]bool,
 	allowedSessions map[string]bool,
-	includeCounted bool,
 ) map[string]RecomputedPattern {
+	type pairKey struct {
+		fp  string
+		sid string
+	}
 	type accum struct {
-		firstDate string
-		lastDate  string
-		occCount  int
-		sessions  map[string]bool
-		bestDate  string
-		bestSig   Signal
-		hasBest   bool
+		firstDate     string
+		lastDate      string
+		occCount      int
+		sessions      map[string]bool
+		bestDate      string
+		bestSig       Signal
+		hasSignalBest bool
+		hasAnyBest    bool
 	}
 	accums := make(map[string]*accum)
+	getAccum := func(fp, date string) *accum {
+		a := accums[fp]
+		if a == nil {
+			a = &accum{
+				firstDate: date,
+				lastDate:  date,
+				sessions:  map[string]bool{},
+			}
+			accums[fp] = a
+		}
+		if date < a.firstDate {
+			a.firstDate = date
+		}
+		if date > a.lastDate {
+			a.lastDate = date
+		}
+		return a
+	}
+
 	for _, date := range slices.Sorted(maps.Keys(snapshots)) {
 		snap := snapshots[date]
+
+		// Index saved per-session credits for this digest.
+		credited := make(map[pairKey]int, len(snap.Counted))
+		countedPresent := make(map[pairKey]bool, len(snap.Counted))
+		for _, ps := range snap.Counted {
+			if ps.SubjectID == "" {
+				continue
+			}
+			if fingerprints != nil && !fingerprints[ps.Fingerprint] {
+				continue
+			}
+			if allowedSessions != nil && !allowedSessions[ps.SubjectID] {
+				continue
+			}
+			k := pairKey{fp: ps.Fingerprint, sid: ps.SubjectID}
+			countedPresent[k] = true
+			if ps.Occurrences > credited[k] {
+				credited[k] = ps.Occurrences
+			}
+		}
+
+		// Count signals per (fp, sid) and select the latest example signal.
+		sigCounts := map[pairKey]int{}
 		for _, sig := range snap.Signals {
 			if cmp.Or(sig.SubjectKind, SubjectSession) != SubjectSession {
 				continue
@@ -311,65 +361,47 @@ func RecomputePatternsFromSnapshots(
 			if allowedSessions != nil && !allowedSessions[sig.SubjectID] {
 				continue
 			}
-			a := accums[fp]
-			if a == nil {
-				a = &accum{
-					firstDate: date,
-					lastDate:  date,
-					sessions:  map[string]bool{},
-				}
-				accums[fp] = a
-			}
-			if date < a.firstDate {
-				a.firstDate = date
-			}
-			if date > a.lastDate {
-				a.lastDate = date
-			}
-			a.occCount++
-			a.sessions[sig.SubjectID] = true
-			if !a.hasBest || date > a.bestDate || (date == a.bestDate && !sig.OccurredAt.Before(a.bestSig.OccurredAt)) {
+			k := pairKey{fp: fp, sid: sig.SubjectID}
+			sigCounts[k]++
+			a := getAccum(fp, date)
+			if !a.hasSignalBest || date > a.bestDate || (date == a.bestDate && !sig.OccurredAt.Before(a.bestSig.OccurredAt)) {
 				a.bestDate = date
 				a.bestSig = sig
-				a.hasBest = true
+				a.hasSignalBest = true
+				a.hasAnyBest = true
 			}
 		}
-		if includeCounted {
-			for _, ps := range snap.Counted {
-				if ps.SubjectID == "" {
-					continue
-				}
-				if fingerprints != nil && !fingerprints[ps.Fingerprint] {
-					continue
-				}
-				if allowedSessions != nil && !allowedSessions[ps.SubjectID] {
-					continue
-				}
-				a := accums[ps.Fingerprint]
-				if a == nil {
-					a = &accum{
-						firstDate: date,
-						lastDate:  date,
-						sessions:  map[string]bool{},
-					}
-					accums[ps.Fingerprint] = a
-				}
-				if a.sessions[ps.SubjectID] {
-					continue
-				}
-				if date < a.firstDate {
-					a.firstDate = date
-				}
-				if date > a.lastDate {
-					a.lastDate = date
-				}
-				a.occCount += max(1, ps.Occurrences)
-				a.sessions[ps.SubjectID] = true
-				if !a.hasBest {
-					a.bestDate = date
-					a.bestSig = Signal{SubjectID: ps.SubjectID}
-					a.hasBest = true
-				}
+
+		// Credit each allowed (fp, sid) in this digest once, preferring saved
+		// occurrence credits when present.
+		seenInDate := map[pairKey]bool{}
+		for k, count := range sigCounts {
+			seenInDate[k] = true
+			a := getAccum(k.fp, date)
+			if a.sessions[k.sid] {
+				continue
+			}
+			a.sessions[k.sid] = true
+			if c := credited[k]; c > 0 {
+				a.occCount += c
+			} else {
+				a.occCount += count
+			}
+		}
+		for k := range countedPresent {
+			if seenInDate[k] {
+				continue
+			}
+			a := getAccum(k.fp, date)
+			if a.sessions[k.sid] {
+				continue
+			}
+			a.sessions[k.sid] = true
+			a.occCount += max(1, credited[k])
+			if !a.hasAnyBest {
+				a.bestDate = date
+				a.bestSig = Signal{SubjectID: k.sid}
+				a.hasAnyBest = true
 			}
 		}
 	}

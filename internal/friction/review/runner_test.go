@@ -454,6 +454,22 @@ func TestPatternLatestExample(t *testing.T) {
 			assert.Equal(t, 2, rows[0].SessionCount)
 			assert.Equal(t, 2, rows[0].OccurrenceCount)
 
+			// Trashing the morning session after the evening session gained a
+			// second occurrence on rebuild must keep the evening session's
+			// original 1 credit (not jump to 2) while keeping ordinal 11.
+			if tc.refresh {
+				require.NoError(t, d.SoftDeleteSession(t.Context(), earlier.id))
+				whileTrashed, _, err := d.ListFrictionPatterns(t.Context(), frictiondb.FrictionPatternFilter{})
+				require.NoError(t, err)
+				require.Len(t, whileTrashed, 1)
+				assert.Equal(t, evening.id, whileTrashed[0].LastSubjectID)
+				assert.Equal(t, new(11), whileTrashed[0].LastOrdinal)
+				assert.Equal(t, 1, whileTrashed[0].SessionCount)
+				assert.Equal(t, 1, whileTrashed[0].OccurrenceCount)
+				_, err = d.RestoreSession(t.Context(), earlier.id)
+				require.NoError(t, err)
+			}
+
 			// Deleting the refreshed session (which now has 2 occurrences in
 			// the digest while the stored pattern total stayed 2) must keep
 			// the surviving morning session's pattern intact.
@@ -753,4 +769,35 @@ func TestDeleteLiveSessionWhileTrashedSiblingExistsDropsSessionsScannedToZero(t 
 	require.NoError(t, err)
 	require.NotNil(t, stored)
 	assert.Equal(t, 0, stored.SessionsScanned, "trashed session A must not keep SessionsScanned at 1 after live session B is deleted")
+}
+
+func TestRestoreContributorThenTrashOtherWithoutRebuildKeepsPattern(t *testing.T) {
+	const day = "2026-09-15"
+	d := dbtest.OpenTestDB(t)
+	r := newRunner(d)
+	errFinding := func(id string) db.FrictionFinding {
+		return finding(id, friction.KindError, "error", "Sample receipt file missing", "", "Bash", 3, 0)
+	}
+	seed(t, d, subject{id: "a", ended: day + "T08:00:00Z", findings: []db.FrictionFinding{errFinding("a")}})
+	_, err := r.BuildDate(t.Context(), day, review.BuildOptions{})
+	require.NoError(t, err)
+
+	// Trash A, add B, rebuild (so Signals has only B while Counted retains A and B).
+	require.NoError(t, d.SoftDeleteSession(t.Context(), "a"))
+	seed(t, d, subject{id: "b", ended: day + "T12:00:00Z", findings: []db.FrictionFinding{errFinding("b")}})
+	_, err = r.BuildDate(t.Context(), day, review.BuildOptions{Rebuild: true})
+	require.NoError(t, err)
+
+	// Restore A without rebuilding yet, then trash B. Live session A must still
+	// keep the pattern visible via its saved Counted credit.
+	_, err = d.RestoreSession(t.Context(), "a")
+	require.NoError(t, err)
+	require.NoError(t, d.SoftDeleteSession(t.Context(), "b"))
+
+	rows, _, err := d.ListFrictionPatterns(t.Context(), frictiondb.FrictionPatternFilter{})
+	require.NoError(t, err)
+	require.Len(t, rows, 1, "restored contributor A must keep pattern visible even before rebuilding")
+	assert.Equal(t, 1, rows[0].SessionCount)
+	assert.Equal(t, 1, rows[0].OccurrenceCount)
+	assert.Equal(t, "a", rows[0].LastSubjectID)
 }

@@ -440,6 +440,15 @@ func purgeDeletedSessionsFromFrictionTx(
 		); err != nil {
 			return fmt.Errorf("updating scrubbed friction digest %s: %w", date, err)
 		}
+		// Remove saved model-written friction_review summaries for this date so
+		// text synthesized from permanently deleted sessions is purged too.
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM insights
+			WHERE type = 'llm_canned' AND kind = 'friction_review'
+			  AND date_from = ? AND date_to = ?`, date, date,
+		); err != nil {
+			return fmt.Errorf("deleting friction review insights for %s: %w", date, err)
+		}
 	}
 
 	if len(affectedFingerprints) == 0 {
@@ -552,7 +561,7 @@ func purgeDeletedSessionsFromFrictionTx(
 		}
 	}
 
-	recomputed := friction.RecomputePatternsFromSnapshots(snapshots, existingPatterns, survivingSessions, true)
+	recomputed := friction.RecomputePatternsFromSnapshots(snapshots, existingPatterns, survivingSessions)
 	for _, fp := range slices.Sorted(maps.Keys(existingPatterns)) {
 		rec, ok := recomputed[fp]
 		if !ok || rec.SessionCount == 0 {

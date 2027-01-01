@@ -557,6 +557,11 @@ func RecomputeNonLivePatterns(
 						referencedSessions[sig.SubjectID] = true
 					}
 				}
+				for _, ps := range snap.Counted {
+					if affected[ps.Fingerprint] && ps.SubjectID != "" {
+						referencedSessions[ps.SubjectID] = true
+					}
+				}
 			}
 		}
 		liveIDs := map[string]bool{}
@@ -567,7 +572,7 @@ func RecomputeNonLivePatterns(
 				return nil, "", err
 			}
 		}
-		recomputed = friction.RecomputePatternsFromSnapshots(snapshots, affected, liveIDs, false)
+		recomputed = friction.RecomputePatternsFromSnapshots(snapshots, affected, liveIDs)
 	}
 
 	filtered := make([]FrictionPattern, 0, len(all))

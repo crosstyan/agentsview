@@ -108,7 +108,6 @@ func TestRecomputePatternsFromSnapshotsOrdersFractionalTimestamps(t *testing.T) 
 		},
 		map[string]bool{fp: true},
 		map[string]bool{"claude:exact": true, "claude:later-ms": true},
-		false,
 	)
 	rec, ok := recomputed[fp]
 	require.True(t, ok)
@@ -116,4 +115,39 @@ func TestRecomputePatternsFromSnapshotsOrdersFractionalTimestamps(t *testing.T) 
 	assert.Equal(t, new(2), rec.LastOrdinal)
 	assert.Equal(t, 2, rec.SessionCount)
 	assert.Equal(t, 2, rec.OccurrenceCount)
+}
+
+func TestRecomputePatternsFromSnapshotsUsesSavedCreditsOverAddedSignals(t *testing.T) {
+	t.Parallel()
+	t1 := time.Date(2026, 9, 14, 10, 0, 0, 0, time.UTC)
+	t2 := time.Date(2026, 9, 14, 11, 0, 0, 0, time.UTC)
+	sig1 := Signal{
+		Kind: KindError, SubjectID: "claude:b", SubjectKind: SubjectSession,
+		Detector: DetectorError, ToolName: "Bash", Text: "shared failure",
+		Ordinal: new(2), OccurredAt: t1,
+	}
+	sig2 := sig1
+	sig2.Ordinal = new(11)
+	sig2.OccurredAt = t2
+	fp := sig1.Fingerprint()
+
+	// Session B originally received 1 credited occurrence, then gained a second
+	// matching signal on rebuild. Recomputing must keep its 1 credit while still
+	// selecting the refreshed ordinal 11 as the latest example.
+	recomputed := RecomputePatternsFromSnapshots(
+		map[string]StoredSnapshot{
+			"2026-09-14": {
+				DigestSnapshot: DigestSnapshot{Date: "2026-09-14", Signals: []Signal{sig1, sig2}},
+				Counted:        []PatternSubject{{Fingerprint: fp, SubjectID: "claude:b", Occurrences: 1}},
+			},
+		},
+		map[string]bool{fp: true},
+		map[string]bool{"claude:b": true},
+	)
+	rec, ok := recomputed[fp]
+	require.True(t, ok)
+	assert.Equal(t, 1, rec.SessionCount)
+	assert.Equal(t, 1, rec.OccurrenceCount, "rebuilt extra signals must not inflate saved credited occurrences")
+	assert.Equal(t, "claude:b", rec.LastSubjectID)
+	assert.Equal(t, new(11), rec.LastOrdinal)
 }

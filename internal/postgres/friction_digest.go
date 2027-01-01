@@ -617,11 +617,16 @@ func purgePGDeletedSessionsFromFrictionTx(
 		return nil
 	}
 
-	var canDeleteFilingState bool
+	var (
+		canDeleteFilingState bool
+		canDeleteInsights    bool
+	)
 	if err := tx.QueryRowContext(ctx, `
-		SELECT COALESCE(has_table_privilege(to_regclass('friction_filing_state'), 'DELETE'), false)`,
-	).Scan(&canDeleteFilingState); err != nil {
-		return fmt.Errorf("checking friction_filing_state purge privilege: %w", err)
+		SELECT
+			COALESCE(has_table_privilege(to_regclass('friction_filing_state'), 'DELETE'), false),
+			COALESCE(has_table_privilege(to_regclass('insights'), 'DELETE'), false)`,
+	).Scan(&canDeleteFilingState, &canDeleteInsights); err != nil {
+		return fmt.Errorf("checking friction auxiliary purge privileges: %w", err)
 	}
 
 	if len(membersByDate) > 0 {
@@ -717,6 +722,15 @@ func purgePGDeletedSessionsFromFrictionTx(
 			string(md), hex.EncodeToString(sum[:]), revision+1, date,
 		); err != nil {
 			return fmt.Errorf("updating scrubbed friction digest %s: %w", date, err)
+		}
+		if canDeleteInsights {
+			if _, err := tx.ExecContext(ctx, `
+				DELETE FROM insights
+				WHERE type = 'llm_canned' AND kind = 'friction_review'
+				  AND date_from = $1 AND date_to = $1`, date,
+			); err != nil {
+				return fmt.Errorf("deleting friction review insights for %s: %w", date, err)
+			}
 		}
 	}
 
@@ -837,7 +851,7 @@ func purgePGDeletedSessionsFromFrictionTx(
 		}
 	}
 
-	recomputed := friction.RecomputePatternsFromSnapshots(snapshots, existingPatterns, survivingSessions, true)
+	recomputed := friction.RecomputePatternsFromSnapshots(snapshots, existingPatterns, survivingSessions)
 	for _, fp := range slices.Sorted(maps.Keys(existingPatterns)) {
 		rec, ok := recomputed[fp]
 		if !ok || rec.SessionCount == 0 {
